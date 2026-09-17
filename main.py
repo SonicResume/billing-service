@@ -257,12 +257,14 @@ async def create_checkout(request: Request):
         "success_url",
         "https://language.sonicresume.com/success"
         "https://srg-scam-check-u12f.vercel.app"
+        "https://noah.sonicresume.com"
     )
 
     cancel_url = data.get(
         "cancel_url",
         "https://language.sonicresume.com/pricing"
         "https://srg-scam-check-u12f.vercel.app/pricing"
+        "https://noah.sonicresume.com"
     )
 
     session = stripe.checkout.Session.create(
