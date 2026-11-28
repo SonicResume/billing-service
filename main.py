@@ -602,6 +602,34 @@ async def create_app_checkout(app_id: str, request: Request):
 
 # APPLICATION SUBSCRIPTION LIFECYCLE
 
+@firestore.transactional
+def save_app_subscription(transaction, ref, values, reservation):
+    snapshot = ref.get(transaction=transaction)
+    current = snapshot.to_dict() or {}
+
+    current_id = current.get("stripeSubscriptionId")
+    incoming_id = values["stripeSubscriptionId"]
+    pending = current.get("checkoutReservation")
+
+    if current_id and current_id != incoming_id:
+        if not reservation or pending != reservation:
+            return False
+
+    if pending and pending != reservation:
+        return False
+
+    if pending and pending == reservation:
+        values.update({
+            "checkoutReservation": firestore.DELETE_FIELD,
+            "checkoutSessionId": firestore.DELETE_FIELD,
+            "pendingPriceId": firestore.DELETE_FIELD,
+            "checkoutReservedAt": firestore.DELETE_FIELD
+        })
+
+    transaction.set(ref, values, merge=True)
+    return True
+
+
 def sync_app_subscription(subscription):
 
     metadata = subscription.get("metadata") or {}
@@ -627,7 +655,7 @@ def sync_app_subscription(subscription):
 
     ref = app_subscription_ref(uid, app_id)
 
-    ref.set({
+    values = {
         "app": app_id,
         "uid": uid,
         "plan": plan["plan"] if active else "free",
@@ -639,7 +667,14 @@ def sync_app_subscription(subscription):
             "cancel_at_period_end", False
         ),
         "updatedAt": firestore.SERVER_TIMESTAMP
-    }, merge=True)
+    }
+
+    save_app_subscription(
+        db.transaction(),
+        ref,
+        values,
+        metadata.get("checkoutReservation")
+    )
 
     return True
 
