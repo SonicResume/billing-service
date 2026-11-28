@@ -462,10 +462,13 @@ def reserve_app_checkout(transaction, ref, price_id):
         raise HTTPException(409, "Subscription already exists")
 
     if data.get("checkoutReservation"):
-        raise HTTPException(
-            409,
-            "A checkout is already pending. Contact support if you cannot complete it."
-        )
+        if data.get("pendingPriceId") != price_id:
+            raise HTTPException(
+                409,
+                "Please complete your existing checkout before selecting another plan."
+            )
+
+        return data["checkoutReservation"]
 
     key = uuid.uuid4().hex
 
@@ -521,6 +524,8 @@ async def create_app_checkout(app_id: str, request: Request):
         price_id
     )
 
+    metadata["checkoutReservation"] = checkout_key
+
     session = stripe.checkout.Session.create(
         idempotency_key=checkout_key,
         mode="subscription",
@@ -538,6 +543,10 @@ async def create_app_checkout(app_id: str, request: Request):
         ),
         cancel_url=base_url + "/pricing"
     )
+
+    app_subscription_ref(uid, app_id).set({
+        "checkoutSessionId": session.id
+    }, merge=True)
 
     return {"url": session.url}
 
