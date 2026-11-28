@@ -447,6 +447,37 @@ def app_subscription(app_id: str, request: Request):
     }
 
 
+@firestore.transactional
+def reserve_app_checkout(transaction, ref, price_id):
+    import uuid
+    import time
+
+    snapshot = ref.get(transaction=transaction)
+    data = snapshot.to_dict() or {}
+
+    if data.get("subscriptionStatus") in (
+        "active", "trialing", "past_due",
+        "unpaid", "incomplete", "paused"
+    ):
+        raise HTTPException(409, "Subscription already exists")
+
+    if data.get("checkoutReservation"):
+        raise HTTPException(
+            409,
+            "A checkout is already pending. Contact support if you cannot complete it."
+        )
+
+    key = uuid.uuid4().hex
+
+    transaction.set(ref, {
+        "checkoutReservation": key,
+        "pendingPriceId": price_id,
+        "checkoutReservedAt": int(time.time())
+    }, merge=True)
+
+    return key
+
+
 @app.post("/apps/{app_id}/checkout")
 async def create_app_checkout(app_id: str, request: Request):
 
@@ -484,12 +515,11 @@ async def create_app_checkout(app_id: str, request: Request):
         "email": email
     }
 
-    import hashlib
-    import time
-
-    checkout_key = hashlib.sha256(
-        f"{uid}:{app_id}:{price_id}:{int(time.time()) // 1800}".encode()
-    ).hexdigest()
+    checkout_key = reserve_app_checkout(
+        db.transaction(),
+        app_subscription_ref(uid, app_id),
+        price_id
+    )
 
     session = stripe.checkout.Session.create(
         idempotency_key=checkout_key,
