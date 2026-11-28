@@ -176,6 +176,9 @@ async def stripe_webhook(request: Request):
         )
 
 
+    if handle_app_event(event):
+        return {"ok": True}
+
     event_id = event.id
 
 
@@ -352,6 +355,13 @@ def verify_payment(session_id: str):
 
             metadata = session.metadata
 
+            if metadata and metadata.get("app"):
+                return {
+                    "success": False,
+                    "message": "Use authenticated app subscription status"
+                }
+
+
             price_id = metadata.get("price_id")
 
             if email and price_id in PRICE_MAP:
@@ -383,3 +393,197 @@ def verify_payment(session_id: str):
             "success": False,
             "message": str(e)
         }
+
+# NOAH APP SUBSCRIPTIONS
+from firebase_admin import auth as firebase_auth
+
+APP_URLS = {
+    "noah-resume": "https://noah-resume.vercel.app"
+}
+
+
+def authenticated_user(request: Request):
+    header = request.headers.get("Authorization", "")
+
+    if not header.startswith("Bearer "):
+        raise HTTPException(401, "Authentication required")
+
+    try:
+        return firebase_auth.verify_id_token(
+            header[7:], check_revoked=True
+        )
+    except Exception:
+        raise HTTPException(401, "Invalid authentication")
+
+
+def app_subscription_ref(uid, app_id):
+    return (
+        db.collection("app_subscriptions")
+        .document(uid)
+        .collection("apps")
+        .document(app_id)
+    )
+
+
+@app.get("/apps/{app_id}/subscription")
+def app_subscription(app_id: str, request: Request):
+    user = authenticated_user(request)
+
+    if app_id not in APP_URLS:
+        raise HTTPException(400, "Unknown application")
+
+    doc = app_subscription_ref(
+        user["uid"], app_id
+    ).get()
+
+    if doc.exists:
+        return doc.to_dict()
+
+    return {
+        "app": app_id,
+        "plan": "free",
+        "credits": 0,
+        "subscriptionStatus": "inactive"
+    }
+
+
+@app.post("/apps/{app_id}/checkout")
+async def create_app_checkout(app_id: str, request: Request):
+
+    user = authenticated_user(request)
+
+    if app_id not in APP_URLS:
+        raise HTTPException(400, "Unknown application")
+
+    data = await request.json()
+    price_id = data.get("price_id")
+
+    if price_id not in PRICE_MAP:
+        raise HTTPException(400, "Invalid subscription price")
+
+    email = user.get("email")
+    uid = user["uid"]
+
+    if not email or not user.get("email_verified"):
+        raise HTTPException(403, "Verified email required")
+
+    existing = app_subscription_ref(uid, app_id).get()
+
+    if existing.exists:
+        status = existing.to_dict().get("subscriptionStatus")
+        if status in ("active", "trialing", "past_due"):
+            raise HTTPException(409, "Subscription already exists")
+
+    base_url = APP_URLS[app_id]
+
+    metadata = {
+        "uid": uid,
+        "app": app_id,
+        "price_id": price_id,
+        "plan": PRICE_MAP[price_id]["plan"],
+        "email": email
+    }
+
+    session = stripe.checkout.Session.create(
+        mode="subscription",
+        payment_method_types=["card"],
+        customer_email=email,
+        client_reference_id=uid,
+        line_items=[
+            {"price": price_id, "quantity": 1}
+        ],
+        metadata=metadata,
+        subscription_data={"metadata": metadata},
+        success_url=(
+            base_url +
+            "/dashboard?session_id={CHECKOUT_SESSION_ID}"
+        ),
+        cancel_url=base_url + "/pricing"
+    )
+
+    return {"url": session.url}
+
+
+# APPLICATION SUBSCRIPTION LIFECYCLE
+
+def sync_app_subscription(subscription):
+
+    metadata = subscription.get("metadata") or {}
+    uid = metadata.get("uid")
+    app_id = metadata.get("app")
+
+    if not uid or app_id not in APP_URLS:
+        return False
+
+    items = subscription["items"]["data"]
+
+    if len(items) != 1:
+        raise RuntimeError("Unexpected subscription items")
+
+    price_id = items[0]["price"]["id"]
+
+    if price_id not in PRICE_MAP:
+        raise RuntimeError("Unknown subscription price")
+
+    status = subscription["status"]
+    active = status in ("active", "trialing")
+    plan = PRICE_MAP[price_id]
+
+    ref = app_subscription_ref(uid, app_id)
+
+    ref.set({
+        "app": app_id,
+        "uid": uid,
+        "plan": plan["plan"] if active else "free",
+        "subscriptionStatus": status,
+        "stripeSubscriptionId": subscription["id"],
+        "stripeCustomerId": subscription["customer"],
+        "priceId": price_id,
+        "cancelAtPeriodEnd": subscription.get(
+            "cancel_at_period_end", False
+        ),
+        "updatedAt": firestore.SERVER_TIMESTAMP
+    }, merge=True)
+
+    return True
+
+
+def handle_app_event(event):
+
+    obj = event.data.object
+    event_type = event.type
+
+    if event_type == "checkout.session.completed":
+        metadata = obj.get("metadata") or {}
+
+        if metadata.get("app") not in APP_URLS:
+            return False
+
+        if obj.get("payment_status") not in (
+            "paid", "no_payment_required"
+        ):
+            return True
+
+        subscription = stripe.Subscription.retrieve(
+            obj["subscription"]
+        )
+
+        return sync_app_subscription(subscription)
+
+    if event_type in (
+        "customer.subscription.created",
+        "customer.subscription.updated",
+        "customer.subscription.deleted"
+    ):
+        metadata = obj.get("metadata") or {}
+
+        if metadata.get("app") not in APP_URLS:
+            return False
+
+        subscription = stripe.Subscription.retrieve(
+            obj["id"]
+        )
+
+        return sync_app_subscription(subscription)
+
+    return False
