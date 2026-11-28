@@ -481,6 +481,24 @@ def reserve_app_checkout(transaction, ref, price_id):
     return key
 
 
+@firestore.transactional
+def release_checkout(transaction, ref, reservation):
+    snapshot = ref.get(transaction=transaction)
+    data = snapshot.to_dict() or {}
+
+    if data.get("checkoutReservation") != reservation:
+        return False
+
+    transaction.update(ref, {
+        "checkoutReservation": firestore.DELETE_FIELD,
+        "checkoutSessionId": firestore.DELETE_FIELD,
+        "pendingPriceId": firestore.DELETE_FIELD,
+        "checkoutReservedAt": firestore.DELETE_FIELD
+    })
+
+    return True
+
+
 @app.post("/apps/{app_id}/checkout")
 async def create_app_checkout(app_id: str, request: Request):
 
@@ -507,6 +525,37 @@ async def create_app_checkout(app_id: str, request: Request):
         status = existing.to_dict().get("subscriptionStatus")
         if status in ("active", "trialing", "past_due"):
             raise HTTPException(409, "Subscription already exists")
+
+    ref = app_subscription_ref(uid, app_id)
+    pending = ref.get().to_dict() or {}
+    session_id = pending.get("checkoutSessionId")
+    reservation = pending.get("checkoutReservation")
+
+    if session_id and reservation:
+        previous = stripe.checkout.Session.retrieve(session_id)
+
+        if previous.status == "open":
+            if pending.get("pendingPriceId") != price_id:
+                raise HTTPException(
+                    409, "Complete your pending checkout first"
+                )
+            return {"url": previous.url}
+
+        if previous.status == "complete":
+            if previous.subscription:
+                subscription = stripe.Subscription.retrieve(
+                    previous.subscription
+                )
+                sync_app_subscription(subscription)
+
+            raise HTTPException(
+                409, "Checkout already completed. Check your dashboard."
+            )
+
+        if previous.status == "expired":
+            release_checkout(
+                db.transaction(), ref, reservation
+            )
 
     base_url = APP_URLS[app_id]
 
@@ -599,6 +648,24 @@ def handle_app_event(event):
 
     obj = event.data.object
     event_type = event.type
+
+    if event_type == "checkout.session.expired":
+        metadata = obj.get("metadata") or {}
+        uid = metadata.get("uid")
+        app_id = metadata.get("app")
+        reservation = metadata.get("checkoutReservation")
+
+        if app_id not in APP_URLS:
+            return False
+
+        if uid and reservation:
+            release_checkout(
+                db.transaction(),
+                app_subscription_ref(uid, app_id),
+                reservation
+            )
+
+        return True
 
     if event_type == "checkout.session.completed":
         metadata = obj.get("metadata") or {}
