@@ -484,7 +484,15 @@ async def create_app_checkout(app_id: str, request: Request):
         "email": email
     }
 
+    import hashlib
+    import time
+
+    checkout_key = hashlib.sha256(
+        f"{uid}:{app_id}:{price_id}:{int(time.time()) // 1800}".encode()
+    ).hexdigest()
+
     session = stripe.checkout.Session.create(
+        idempotency_key=checkout_key,
         mode="subscription",
         payment_method_types=["card"],
         customer_email=email,
