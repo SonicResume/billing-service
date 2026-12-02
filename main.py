@@ -645,7 +645,7 @@ def close_scamcheck_account(request: Request):
             raise HTTPException(403, "Ownership verification failed")
 
         if subscription.get("status") != "canceled":
-            stripe.Subscription.cancel(subscription_id)
+            stripe.Subscription.modify(subscription_id, cancel_at_period_end=True)
 
     ref.set({
         "accountDeleted": True,
