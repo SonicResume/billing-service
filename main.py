@@ -1146,3 +1146,41 @@ async def claim_scamcheck_checkout(request: Request):
         raise HTTPException(409, "Activation pending")
 
     return {"success": True}
+
+
+@app.post("/apps/scamcheck/portal")
+def scamcheck_billing_portal(request: Request):
+    user = authenticated_user(request)
+    ref = app_subscription_ref(user["uid"], "scamcheck")
+    saved = ref.get().to_dict() or {}
+
+    if saved.get("accountDeleted") or saved.get("deletionPending"):
+        raise HTTPException(403, "Account closed")
+
+    subscription_id = saved.get("stripeSubscriptionId")
+    if not subscription_id:
+        raise HTTPException(404, "No subscription found")
+
+    subscription = stripe_dict(
+        stripe.Subscription.retrieve(subscription_id)
+    )
+
+    metadata = subscription.get("metadata") or {}
+
+    if (
+        metadata.get("uid") != user["uid"]
+        or metadata.get("app") != "scamcheck"
+    ):
+        raise HTTPException(403, "Ownership verification failed")
+
+    configuration = os.getenv("SCAMCHECK_PORTAL_CONFIGURATION")
+    if not configuration:
+        raise HTTPException(503, "Billing portal not configured")
+
+    session = stripe.billing_portal.Session.create(
+        customer=subscription["customer"],
+        configuration=configuration,
+        return_url=APP_URLS["scamcheck"] + "/profile"
+    )
+
+    return {"url": session.url}
