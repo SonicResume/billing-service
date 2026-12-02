@@ -426,6 +426,45 @@ def app_subscription_ref(uid, app_id):
     )
 
 
+
+@firestore.transactional
+def consume_scamcheck_credit(transaction, ref):
+    data = ref.get(transaction=transaction).to_dict() or {}
+
+    if data.get("accountDeleted") or data.get("deletionPending"):
+        raise HTTPException(403, "Account closed")
+
+    if data.get("subscriptionStatus") in ("active", "trialing"):
+        return {"allowed": True, "unlimited": True}
+
+    used = int(data.get("freeAuditsUsed", 0))
+
+    if used >= 20:
+        raise HTTPException(
+            402,
+            "Your 20 free checks are exhausted. Upgrade to continue."
+        )
+
+    transaction.set(
+        ref,
+        {"freeAuditsUsed": used + 1},
+        merge=True
+    )
+
+    return {
+        "allowed": True,
+        "unlimited": False,
+        "remaining": 19 - used
+    }
+
+
+@app.post("/apps/scamcheck/consume-credit")
+def scamcheck_consume_credit(request: Request):
+    user = authenticated_user(request)
+    ref = app_subscription_ref(user["uid"], "scamcheck")
+    return consume_scamcheck_credit(db.transaction(), ref)
+
+
 @app.get("/apps/{app_id}/subscription")
 def app_subscription(app_id: str, request: Request):
     user = authenticated_user(request)
@@ -436,6 +475,16 @@ def app_subscription(app_id: str, request: Request):
     doc = app_subscription_ref(
         user["uid"], app_id
     ).get()
+
+    if app_id == "scamcheck":
+        data = doc.to_dict() or {}
+        data.setdefault("app", app_id)
+        data.setdefault("plan", "free")
+        data.setdefault("subscriptionStatus", "inactive")
+        data["freeCreditsRemaining"] = max(
+            0, 20 - int(data.get("freeAuditsUsed", 0))
+        )
+        return data
 
     if doc.exists:
         return doc.to_dict()
