@@ -398,7 +398,8 @@ def verify_payment(session_id: str):
 from firebase_admin import auth as firebase_auth
 
 APP_URLS = {
-    "noah-resume": "https://noah-resume.vercel.app"
+    "noah-resume": "https://noah-resume.vercel.app",
+    "scamcheck": "https://srg-scam-check-u12f.vercel.app"
 }
 
 
@@ -455,6 +456,9 @@ def reserve_app_checkout(transaction, ref, price_id):
     snapshot = ref.get(transaction=transaction)
     data = snapshot.to_dict() or {}
 
+    if data.get("accountDeleted") or data.get("deletionPending"):
+        raise HTTPException(409, "Account closed or deletion pending")
+
     if data.get("subscriptionStatus") in (
         "active", "trialing", "past_due",
         "unpaid", "incomplete", "paused"
@@ -497,6 +501,119 @@ def release_checkout(transaction, ref, reservation):
     })
 
     return True
+
+
+
+@app.post("/apps/{app_id}/cancel")
+def cancel_app_subscription(app_id: str, request: Request):
+    user = authenticated_user(request)
+
+    if app_id != "scamcheck":
+        raise HTTPException(400, "Unsupported application")
+
+    ref = app_subscription_ref(user["uid"], app_id)
+    saved = ref.get().to_dict() or {}
+    subscription_id = saved.get("stripeSubscriptionId")
+
+    if not subscription_id:
+        raise HTTPException(404, "No subscription found")
+
+    subscription = stripe_dict(
+        stripe.Subscription.retrieve(subscription_id)
+    )
+
+    metadata = subscription.get("metadata") or {}
+
+    if (
+        metadata.get("uid") != user["uid"]
+        or metadata.get("app") != app_id
+    ):
+        raise HTTPException(403, "Ownership verification failed")
+
+    if subscription.get("status") not in (
+        "active", "trialing", "past_due"
+    ):
+        raise HTTPException(409, "Subscription is not cancellable")
+
+    if not subscription.get("cancel_at_period_end"):
+        subscription = stripe_dict(
+            stripe.Subscription.modify(
+                subscription_id,
+                cancel_at_period_end=True
+            )
+        )
+
+    ref.update({"cancelAtPeriodEnd": True})
+
+    return {
+        "status": subscription.get("status"),
+        "cancelAtPeriodEnd": True,
+        "message": "Cancellation scheduled."
+    }
+
+
+
+@firestore.transactional
+def reserve_account_deletion(transaction, ref):
+    saved = ref.get(transaction=transaction).to_dict() or {}
+
+    if saved.get("accountDeleted"):
+        return saved
+
+    if saved.get("checkoutReservation"):
+        raise HTTPException(409, "Resolve pending checkout first")
+
+    transaction.set(ref, {
+        "deletionPending": True
+    }, merge=True)
+
+    return saved
+
+
+@app.post("/apps/scamcheck/close-account")
+def close_scamcheck_account(request: Request):
+    import time
+
+    user = authenticated_user(request)
+
+    if time.time() - user.get("auth_time", 0) > 300:
+        raise HTTPException(403, "Please sign in again")
+
+    ref = app_subscription_ref(user["uid"], "scamcheck")
+
+    saved = reserve_account_deletion(db.transaction(), ref)
+
+    if saved.get("accountDeleted"):
+        return {"success": True}
+
+    subscription_id = saved.get("stripeSubscriptionId")
+
+    if subscription_id:
+        subscription = stripe_dict(
+            stripe.Subscription.retrieve(subscription_id)
+        )
+
+        metadata = subscription.get("metadata") or {}
+
+        if (
+            metadata.get("uid") != user["uid"]
+            or metadata.get("app") != "scamcheck"
+        ):
+            raise HTTPException(403, "Ownership verification failed")
+
+        if subscription.get("status") != "canceled":
+            stripe.Subscription.cancel(subscription_id)
+
+    ref.set({
+        "accountDeleted": True,
+        "deletionPending": False,
+        "subscriptionStatus": "canceled",
+        "plan": "free",
+        "credits": 0,
+        "deletedAt": firestore.SERVER_TIMESTAMP
+    }, merge=True)
+
+    return {"success": True}
 
 
 @app.post("/apps/{app_id}/checkout")
@@ -607,6 +724,9 @@ def save_app_subscription(transaction, ref, values, reservation):
     snapshot = ref.get(transaction=transaction)
     current = snapshot.to_dict() or {}
 
+    if current.get("accountDeleted") or current.get("deletionPending"):
+        return False
+
     current_id = current.get("stripeSubscriptionId")
     incoming_id = values["stripeSubscriptionId"]
     pending = current.get("checkoutReservation")
@@ -630,7 +750,17 @@ def save_app_subscription(transaction, ref, values, reservation):
     return True
 
 
+def stripe_dict(value):
+    if isinstance(value, dict):
+        return value
+    if hasattr(value, "_to_dict_recursive"):
+        return value._to_dict_recursive()
+    return dict(value)
+
+
 def sync_app_subscription(subscription):
+    subscription = stripe_dict(subscription)
+
 
     metadata = subscription.get("metadata") or {}
     uid = metadata.get("uid")
@@ -681,7 +811,7 @@ def sync_app_subscription(subscription):
 
 def handle_app_event(event):
 
-    obj = event.data.object
+    obj = stripe_dict(event.data.object)
     event_type = event.type
 
     if event_type == "checkout.session.expired":
@@ -717,7 +847,8 @@ def handle_app_event(event):
             obj["subscription"]
         )
 
-        return sync_app_subscription(subscription)
+        sync_app_subscription(subscription)
+        return True
 
     if event_type in (
         "customer.subscription.created",
@@ -733,6 +864,7 @@ def handle_app_event(event):
             obj["id"]
         )
 
-        return sync_app_subscription(subscription)
+        sync_app_subscription(subscription)
+        return True
 
     return False
