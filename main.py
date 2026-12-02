@@ -843,6 +843,8 @@ def handle_app_event(event):
         ):
             return True
 
+        record_guest_payment(obj)
+
         subscription = stripe.Subscription.retrieve(
             obj["subscription"]
         )
@@ -868,3 +870,188 @@ def handle_app_event(event):
         return True
 
     return False
+
+
+@firestore.transactional
+def reserve_guest_claim(transaction, ref, price_id, session_id):
+    import uuid
+    import time
+
+    saved = ref.get(transaction=transaction).to_dict() or {}
+
+    if saved.get("accountDeleted") or saved.get("deletionPending"):
+        raise HTTPException(409, "Account closed")
+
+    if saved.get("subscriptionStatus") in (
+        "active", "trialing", "past_due",
+        "unpaid", "incomplete", "paused"
+    ):
+        raise HTTPException(409, "Existing subscription found")
+
+    if saved.get("checkoutReservation"):
+        if saved.get("checkoutSessionId") != session_id:
+            raise HTTPException(409, "Another checkout is pending")
+        return saved["checkoutReservation"]
+
+    key = uuid.uuid4().hex
+
+    transaction.set(ref, {
+        "checkoutReservation": key,
+        "checkoutSessionId": session_id,
+        "pendingPriceId": price_id,
+        "checkoutReservedAt": int(time.time())
+    }, merge=True)
+
+    return key
+
+
+def record_guest_payment(session):
+    metadata = session.get("metadata") or {}
+    details = session.get("customer_details") or {}
+    email = (details.get("email") or "").strip().lower()
+
+    if (
+        metadata.get("app") == "scamcheck"
+        and metadata.get("checkout_type") == "guest"
+        and session.get("payment_status") == "paid"
+        and email
+    ):
+        db.collection("scamcheck_guest_payments").document(
+            session["id"]
+        ).set({
+            "email": email,
+            "subscriptionId": session["subscription"],
+            "priceId": metadata["price_id"],
+            "updatedAt": firestore.SERVER_TIMESTAMP
+        }, merge=True)
+
+@app.post("/apps/scamcheck/public-checkout")
+async def scamcheck_public_checkout(request: Request):
+    data = await request.json()
+    price_id = data.get("price_id")
+
+    allowed_prices = {
+        "price_1TbF9BPE4wCsfg732ScUJfmc",
+        "price_1TnzrFPE4wCsfg73xSOMZNuH",
+        "price_1TGwAJPE4wCsfg73gMQlv8Ph"
+    }
+
+    if price_id not in allowed_prices:
+        raise HTTPException(400, "Invalid subscription price")
+
+    base_url = APP_URLS["scamcheck"]
+
+    metadata = {
+        "app": "scamcheck",
+        "price_id": price_id,
+        "plan": PRICE_MAP[price_id]["plan"],
+        "checkout_type": "guest"
+    }
+
+    session = stripe.checkout.Session.create(
+        mode="subscription",
+        payment_method_types=["card"],
+        line_items=[
+            {"price": price_id, "quantity": 1}
+        ],
+        metadata=metadata,
+        subscription_data={"metadata": metadata},
+        success_url=(
+            base_url +
+            "/login?session_id={CHECKOUT_SESSION_ID}"
+        ),
+        cancel_url=base_url + "/pricing"
+    )
+
+    return {"url": session.url}
+
+
+
+@app.post("/apps/scamcheck/claim-checkout")
+async def claim_scamcheck_checkout(request: Request):
+    user = authenticated_user(request)
+
+    if not user.get("email_verified"):
+        raise HTTPException(403, "Verify your email to activate your subscription")
+
+    data = await request.json()
+    session_id = data.get("session_id")
+
+    if not session_id or not isinstance(session_id, str):
+        raise HTTPException(400, "Checkout session required")
+
+    session = stripe_dict(
+        stripe.checkout.Session.retrieve(session_id)
+    )
+
+    metadata = session.get("metadata") or {}
+
+    if metadata.get("app") != "scamcheck":
+        raise HTTPException(403, "Invalid application")
+
+    if metadata.get("checkout_type") != "guest":
+        raise HTTPException(400, "Invalid checkout type")
+
+    if session.get("status") != "complete" or session.get("payment_status") != "paid":
+        raise HTTPException(409, "Payment not completed")
+
+    details = session.get("customer_details") or {}
+    paid_email = (details.get("email") or "").strip().lower()
+    user_email = (user.get("email") or "").strip().lower()
+
+    if not paid_email or paid_email != user_email:
+        raise HTTPException(403, "Sign in with your payment email")
+
+    subscription = stripe_dict(
+        stripe.Subscription.retrieve(session["subscription"])
+    )
+
+    sub_meta = subscription.get("metadata") or {}
+
+    if sub_meta.get("app") != "scamcheck":
+        raise HTTPException(403, "Invalid subscription")
+
+    if sub_meta.get("uid") and sub_meta["uid"] != user["uid"]:
+        raise HTTPException(409, "Subscription already claimed")
+
+    if subscription.get("status") not in ("active", "trialing"):
+        raise HTTPException(409, "Subscription is not active")
+
+    ref = app_subscription_ref(user["uid"], "scamcheck")
+    saved = ref.get().to_dict() or {}
+
+    if saved.get("accountDeleted") or saved.get("deletionPending"):
+        raise HTTPException(409, "Account closed")
+
+    if saved.get("stripeSubscriptionId") == subscription["id"]:
+        return {"success": True}
+
+    if saved.get("subscriptionStatus") in (
+        "active", "trialing", "past_due", "unpaid",
+        "incomplete", "paused"
+    ):
+        raise HTTPException(409, "Existing subscription found")
+
+    record_guest_payment(session)
+
+    reservation = reserve_guest_claim(
+        db.transaction(), ref, metadata["price_id"], session_id
+    )
+
+    subscription = stripe.Subscription.modify(
+        subscription["id"],
+        metadata={
+            "uid": user["uid"],
+            "email": user_email,
+            "checkoutReservation": reservation
+        }
+    )
+
+    sync_app_subscription(subscription)
+
+    confirmed = ref.get().to_dict() or {}
+
+    if confirmed.get("stripeSubscriptionId") != session["subscription"]:
+        raise HTTPException(409, "Activation pending")
+
+    return {"success": True}
