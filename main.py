@@ -581,6 +581,49 @@ def close_scamcheck_account(request: Request):
 
     ref = app_subscription_ref(user["uid"], "scamcheck")
 
+    email = (user.get("email") or "").strip().lower()
+
+    if not email or not user.get("email_verified"):
+        raise HTTPException(
+            403, "Verify your email before closing your account"
+        )
+
+    existing = ref.get().to_dict() or {}
+
+    for doc in db.collection("scamcheck_guest_payments").where(
+        "email", "==", email
+    ).stream():
+        payment = doc.to_dict() or {}
+        guest_id = payment.get("subscriptionId")
+
+        if not guest_id:
+            raise HTTPException(
+                409, "Unresolved payment. Contact billing support."
+            )
+
+        guest = stripe_dict(
+            stripe.Subscription.retrieve(guest_id)
+        )
+
+        metadata = guest.get("metadata") or {}
+
+        if metadata.get("app") != "scamcheck":
+            continue
+
+        if guest.get("status") in ("canceled", "incomplete_expired"):
+            continue
+
+        if (
+            guest_id == existing.get("stripeSubscriptionId")
+            and metadata.get("uid") == user["uid"]
+        ):
+            continue
+
+        raise HTTPException(
+            409,
+            "Unresolved subscription. Contact billing support before closing your account."
+        )
+
     saved = reserve_account_deletion(db.transaction(), ref)
 
     if saved.get("accountDeleted"):
