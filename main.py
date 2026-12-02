@@ -977,8 +977,56 @@ async def claim_scamcheck_checkout(request: Request):
     data = await request.json()
     session_id = data.get("session_id")
 
-    if not session_id or not isinstance(session_id, str):
-        raise HTTPException(400, "Checkout session required")
+    if not session_id:
+        email = (user.get("email") or "").strip().lower()
+        if not email:
+            raise HTTPException(403, "Verified email required")
+
+        matches = []
+
+        for doc in db.collection("scamcheck_guest_payments").where(
+            "email", "==", email
+        ).stream():
+            candidate = stripe_dict(
+                stripe.checkout.Session.retrieve(doc.id)
+            )
+            meta = candidate.get("metadata") or {}
+            details = candidate.get("customer_details") or {}
+
+            if (
+                meta.get("app") != "scamcheck"
+                or meta.get("checkout_type") != "guest"
+                or candidate.get("status") != "complete"
+                or candidate.get("payment_status") != "paid"
+                or (details.get("email") or "").strip().lower() != email
+                or not candidate.get("subscription")
+            ):
+                continue
+
+            sub = stripe_dict(
+                stripe.Subscription.retrieve(candidate["subscription"])
+            )
+            sub_meta = sub.get("metadata") or {}
+
+            if (
+                sub.get("status") in ("active", "trialing")
+                and sub_meta.get("app") == "scamcheck"
+                and sub_meta.get("uid") in (None, "", user["uid"])
+            ):
+                matches.append(doc.id)
+
+        if not matches:
+            return {"success": False, "found": False}
+
+        if len(matches) > 1:
+            raise HTTPException(
+                409, "Multiple subscriptions found. Contact billing support."
+            )
+
+        session_id = matches[0]
+
+    if not isinstance(session_id, str):
+        raise HTTPException(400, "Invalid checkout session")
 
     session = stripe_dict(
         stripe.checkout.Session.retrieve(session_id)
