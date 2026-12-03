@@ -162,29 +162,45 @@ async def stripe_webhook(request: Request):
     payload = await request.body()
     signature = request.headers.get("stripe-signature")
 
+    import logging
+    logger = logging.getLogger("uvicorn.error")
+
     event = None
 
     if not signature:
+        logger.warning("Stripe webhook: missing signature header")
         raise HTTPException(400, "Missing Stripe signature")
 
-    for secret in (
-        WEBHOOK_SECRET,
-        os.getenv("NOAH_STRIPE_WEBHOOK_SECRET")
+    for name, secret in (
+        ("PRIMARY", WEBHOOK_SECRET),
+        ("NOAH", os.getenv("NOAH_STRIPE_WEBHOOK_SECRET"))
     ):
         if not secret:
+            logger.warning("Stripe webhook: %s secret missing", name)
             continue
 
         try:
             event = stripe.Webhook.construct_event(
-                payload, signature, secret
+                payload, signature, secret.strip()
+            )
+            logger.info(
+                "Stripe webhook verified: %s event=%s type=%s",
+                name, event.id, event.type
             )
             break
+
         except stripe.SignatureVerificationError:
+            logger.warning(
+                "Stripe webhook: %s signature mismatch", name
+            )
             continue
+
         except ValueError:
+            logger.warning("Stripe webhook: invalid payload")
             raise HTTPException(400, "Invalid webhook payload")
 
     if event is None:
+        logger.error("Stripe webhook: all signature checks failed")
         raise HTTPException(400, "Invalid Stripe signature")
 
     if handle_app_event(event):
