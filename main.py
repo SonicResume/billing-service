@@ -259,15 +259,11 @@ async def create_checkout(request: Request):
     success_url = data.get(
         "success_url",
         "https://language.sonicresume.com/success"
-        "https://srg-scam-check-u12f.vercel.app"
-        "https://noah.sonicresume.com"
     )
 
     cancel_url = data.get(
         "cancel_url",
         "https://language.sonicresume.com/pricing"
-        "https://srg-scam-check-u12f.vercel.app/pricing"
-        "https://noah.sonicresume.com"
     )
 
     session = stripe.checkout.Session.create(
@@ -399,7 +395,8 @@ from firebase_admin import auth as firebase_auth
 
 APP_URLS = {
     "noah-resume": "https://noah-resume.vercel.app",
-    "scamcheck": "https://srg-scam-check-u12f.vercel.app"
+    "scamcheck": "https://srg-scam-check-u12f.vercel.app",
+    "noah-workspace": "https://noah.sonicresume.com"
 }
 
 
@@ -418,6 +415,8 @@ def authenticated_user(request: Request):
 
 
 def app_subscription_ref(uid, app_id):
+    if app_id == "noah-workspace":
+        app_id = "noah-resume"
     return (
         db.collection("app_subscriptions")
         .document(uid)
@@ -768,6 +767,9 @@ async def create_app_checkout(app_id: str, request: Request):
 
     base_url = APP_URLS[app_id]
 
+    if app_id == "noah-workspace":
+        app_id = "noah-resume"
+
     metadata = {
         "uid": uid,
         "app": app_id,
@@ -845,6 +847,8 @@ def save_app_subscription(transaction, ref, values, reservation):
 def stripe_dict(value):
     if isinstance(value, dict):
         return value
+    if hasattr(value, "to_dict"):
+        return value.to_dict()
     if hasattr(value, "_to_dict_recursive"):
         return value._to_dict_recursive()
     return dict(value)
@@ -936,6 +940,7 @@ def handle_app_event(event):
             return True
 
         record_guest_payment(obj)
+        record_noah_guest_payment(obj)
 
         subscription = stripe.Subscription.retrieve(
             obj["subscription"]
@@ -1233,3 +1238,464 @@ def scamcheck_billing_portal(request: Request):
     )
 
     return {"url": session.url}
+
+
+# NOAH WORKSPACE COMMERCIAL BILLING
+
+def noah_owned_subscription(request):
+    user = authenticated_user(request)
+
+    if not user.get("email_verified"):
+        raise HTTPException(403, "Verified email required")
+
+    matches = []
+
+    for app_id in ("noah-resume",):
+        ref = app_subscription_ref(user["uid"], app_id)
+        saved = ref.get().to_dict() or {}
+
+        if saved.get("accountDeleted") or saved.get("deletionPending"):
+            continue
+
+        sid = saved.get("stripeSubscriptionId")
+        if not sid:
+            continue
+
+        sub = stripe_dict(stripe.Subscription.retrieve(sid))
+        meta = sub.get("metadata") or {}
+
+        if meta.get("uid") != user["uid"] or meta.get("app") != app_id:
+            raise HTTPException(403, "Ownership verification failed")
+
+        if sub.get("status") not in ("canceled", "incomplete_expired"):
+            matches.append(sub)
+
+    if len(matches) > 1:
+        raise HTTPException(409, "Multiple subscriptions. Contact support")
+
+    return matches[0] if matches else None
+
+
+@app.get("/commercial/noah-workspace/subscription")
+def noah_commercial_subscription(request: Request):
+    sub = noah_owned_subscription(request)
+
+    if not sub:
+        return {
+            "plan": "free",
+            "subscriptionStatus": "inactive",
+            "paid": False
+        }
+
+    items = sub["items"]["data"]
+
+    if len(items) != 1:
+        raise HTTPException(409, "Unexpected subscription items")
+
+    item = items[0]
+    price = item["price"]
+    plan = PRICE_MAP.get(price["id"])
+
+    if not plan:
+        raise HTTPException(409, "Unknown subscription price")
+
+    active = sub["status"] in ("active", "trialing")
+
+    return {
+        "plan": plan["plan"] if active else "free",
+        "subscriptionStatus": sub["status"],
+        "paid": active,
+        "cancelAtPeriodEnd": sub.get("cancel_at_period_end", False),
+        "renewalDate": item.get("current_period_end") or sub.get("current_period_end"),
+        "amount": price.get("unit_amount"),
+        "currency": price.get("currency"),
+        "interval": (price.get("recurring") or {}).get("interval")
+    }
+
+
+@app.post("/commercial/noah-workspace/cancel")
+def noah_commercial_cancel(request: Request):
+    sub = noah_owned_subscription(request)
+
+    if not sub:
+        raise HTTPException(404, "No subscription found")
+
+    if sub["status"] not in ("active", "trialing", "past_due"):
+        raise HTTPException(409, "Subscription cannot be canceled here")
+
+    updated = stripe.Subscription.modify(
+        sub["id"], cancel_at_period_end=True
+    )
+
+    sync_app_subscription(updated)
+
+    return {"success": True, "cancelAtPeriodEnd": True}
+
+
+@app.post("/commercial/noah-workspace/reactivate")
+def noah_commercial_reactivate(request: Request):
+    sub = noah_owned_subscription(request)
+
+    if not sub:
+        raise HTTPException(404, "No subscription found")
+
+    if sub["status"] not in ("active", "trialing"):
+        raise HTTPException(409, "Subscription cannot be reactivated")
+
+    updated = stripe.Subscription.modify(
+        sub["id"], cancel_at_period_end=False
+    )
+
+    sync_app_subscription(updated)
+
+    return {"success": True, "cancelAtPeriodEnd": False}
+
+
+@app.post("/commercial/noah-workspace/portal")
+def noah_commercial_portal(request: Request):
+    sub = noah_owned_subscription(request)
+
+    if not sub:
+        raise HTTPException(404, "No subscription found")
+
+    configuration = os.getenv("NOAH_PORTAL_CONFIGURATION")
+
+    if not configuration:
+        raise HTTPException(503, "NOAH billing portal not configured")
+
+    # Prevent exposing unrelated subscriptions in the portal.
+    for other in stripe.Subscription.list(
+        customer=sub["customer"], status="all", limit=100
+    ).auto_paging_iter():
+        if other.id != sub["id"]:
+            raise HTTPException(409, "Shared customer requires billing support")
+
+    session = stripe.billing_portal.Session.create(
+        customer=sub["customer"],
+        configuration=configuration,
+        return_url=APP_URLS["noah-workspace"] + "/dashboard"
+    )
+
+    return {"url": session.url}
+
+
+def record_noah_guest_payment(session):
+    metadata = session.get("metadata") or {}
+    details = session.get("customer_details") or {}
+    email = (details.get("email") or "").strip().lower()
+
+    if (
+        metadata.get("app") == "noah-resume"
+        and metadata.get("checkout_type") == "guest"
+        and session.get("payment_status") == "paid"
+        and email
+    ):
+        db.collection("noah_guest_payments").document(
+            session["id"]
+        ).set({
+            "email": email,
+            "subscriptionId": session["subscription"],
+            "priceId": metadata["price_id"],
+            "updatedAt": firestore.SERVER_TIMESTAMP
+        }, merge=True)
+
+
+@app.post("/apps/noah-workspace/public-checkout")
+async def noah_public_checkout(request: Request):
+    data = await request.json()
+    price_id = data.get("price_id")
+
+    allowed_prices = {
+        "price_1TbF9BPE4wCsfg732ScUJfmc",
+        "price_1TnzrFPE4wCsfg73xSOMZNuH",
+        "price_1TGwAJPE4wCsfg73gMQlv8Ph"
+    }
+
+    if price_id not in allowed_prices:
+        raise HTTPException(400, "Invalid subscription price")
+
+    base_url = APP_URLS["noah-workspace"]
+
+    metadata = {
+        "app": "noah-resume",
+        "price_id": price_id,
+        "plan": PRICE_MAP[price_id]["plan"],
+        "checkout_type": "guest"
+    }
+
+    session = stripe.checkout.Session.create(
+        mode="subscription",
+        payment_method_types=["card"],
+        line_items=[
+            {"price": price_id, "quantity": 1}
+        ],
+        metadata=metadata,
+        subscription_data={"metadata": metadata},
+        success_url=(
+            base_url +
+            "/auth?session_id={CHECKOUT_SESSION_ID}"
+        ),
+        cancel_url=base_url + "/pricing"
+    )
+
+    return {"url": session.url}
+
+
+
+
+
+@app.post("/apps/noah-workspace/claim-checkout")
+async def claim_noah_checkout(request: Request):
+    user = authenticated_user(request)
+
+    if not user.get("email_verified"):
+        raise HTTPException(403, "Verify your email to activate your subscription")
+
+    data = await request.json()
+    session_id = data.get("session_id")
+
+    if not session_id:
+        email = (user.get("email") or "").strip().lower()
+        if not email:
+            raise HTTPException(403, "Verified email required")
+
+        matches = []
+
+        for doc in db.collection("noah_guest_payments").where(
+            "email", "==", email
+        ).stream():
+            candidate = stripe_dict(
+                stripe.checkout.Session.retrieve(doc.id)
+            )
+            meta = candidate.get("metadata") or {}
+            details = candidate.get("customer_details") or {}
+
+            if (
+                meta.get("app") != "noah-resume"
+                or meta.get("checkout_type") != "guest"
+                or candidate.get("status") != "complete"
+                or candidate.get("payment_status") != "paid"
+                or (details.get("email") or "").strip().lower() != email
+                or not candidate.get("subscription")
+            ):
+                continue
+
+            sub = stripe_dict(
+                stripe.Subscription.retrieve(candidate["subscription"])
+            )
+            sub_meta = sub.get("metadata") or {}
+
+            if (
+                sub.get("status") in ("active", "trialing")
+                and sub_meta.get("app") == "noah-resume"
+                and sub_meta.get("uid") in (None, "", user["uid"])
+            ):
+                matches.append(doc.id)
+
+        if not matches:
+            return {"success": False, "found": False}
+
+        if len(matches) > 1:
+            raise HTTPException(
+                409, "Multiple subscriptions found. Contact billing support."
+            )
+
+        session_id = matches[0]
+
+    if not isinstance(session_id, str):
+        raise HTTPException(400, "Invalid checkout session")
+
+    session = stripe_dict(
+        stripe.checkout.Session.retrieve(session_id)
+    )
+
+    metadata = session.get("metadata") or {}
+
+    if metadata.get("app") != "noah-resume":
+        raise HTTPException(403, "Invalid application")
+
+    if metadata.get("checkout_type") != "guest":
+        raise HTTPException(400, "Invalid checkout type")
+
+    if session.get("status") != "complete" or session.get("payment_status") != "paid":
+        raise HTTPException(409, "Payment not completed")
+
+    details = session.get("customer_details") or {}
+    paid_email = (details.get("email") or "").strip().lower()
+    user_email = (user.get("email") or "").strip().lower()
+
+    if not paid_email or paid_email != user_email:
+        raise HTTPException(403, "Sign in with your payment email")
+
+    subscription = stripe_dict(
+        stripe.Subscription.retrieve(session["subscription"])
+    )
+
+
+    items = (subscription.get("items") or {}).get("data") or []
+
+    if len(items) != 1:
+        raise HTTPException(409, "Unexpected subscription items")
+
+    actual_price = (items[0].get("price") or {}).get("id")
+
+    if (
+        actual_price not in PRICE_MAP
+        or actual_price != metadata.get("price_id")
+    ):
+        raise HTTPException(409, "Subscription price mismatch")
+
+    sub_meta = subscription.get("metadata") or {}
+
+    if sub_meta.get("app") != "noah-resume":
+        raise HTTPException(403, "Invalid subscription")
+
+    if sub_meta.get("uid") and sub_meta["uid"] != user["uid"]:
+        raise HTTPException(409, "Subscription already claimed")
+
+    if subscription.get("status") not in ("active", "trialing"):
+        raise HTTPException(409, "Subscription is not active")
+
+    ref = app_subscription_ref(user["uid"], "noah-resume")
+    saved = ref.get().to_dict() or {}
+
+    if saved.get("accountDeleted") or saved.get("deletionPending"):
+        raise HTTPException(409, "Account closed")
+
+    if saved.get("stripeSubscriptionId") == subscription["id"]:
+        return {"success": True}
+
+    if saved.get("subscriptionStatus") in (
+        "active", "trialing", "past_due", "unpaid",
+        "incomplete", "paused"
+    ):
+        raise HTTPException(409, "Existing subscription found")
+
+    record_noah_guest_payment(session)
+
+    reservation = reserve_guest_claim(
+        db.transaction(), ref, metadata["price_id"], session_id
+    )
+
+    subscription = stripe.Subscription.modify(
+        subscription["id"],
+        metadata={
+            "uid": user["uid"],
+            "email": user_email,
+            "checkoutReservation": reservation
+        }
+    )
+
+    sync_app_subscription(subscription)
+
+    confirmed = ref.get().to_dict() or {}
+
+    if confirmed.get("stripeSubscriptionId") != session["subscription"]:
+        raise HTTPException(409, "Activation pending")
+
+    return {"success": True}
+
+@app.post("/commercial/noah-workspace/close-account")
+def close_noah_account(request: Request):
+    import time
+
+    user = authenticated_user(request)
+
+    if time.time() - user.get("auth_time", 0) > 300:
+        raise HTTPException(403, "Please sign in again")
+
+    email = (user.get("email") or "").strip().lower()
+
+    if not email or not user.get("email_verified"):
+        raise HTTPException(403, "Verified email required")
+
+    ref = app_subscription_ref(user["uid"], "noah-resume")
+    saved = ref.get().to_dict() or {}
+
+    if saved.get("accountDeleted"):
+        return {"success": True, "accountDeleted": True}
+
+    for doc in db.collection("noah_guest_payments").where(
+        "email", "==", email
+    ).stream():
+        payment = doc.to_dict() or {}
+        sid = payment.get("subscriptionId")
+
+        if not sid:
+            raise HTTPException(409, "Unresolved payment")
+
+        guest = stripe_dict(stripe.Subscription.retrieve(sid))
+        metadata = guest.get("metadata") or {}
+
+        if metadata.get("app") != "noah-resume":
+            continue
+
+        if guest.get("status") in ("canceled", "incomplete_expired"):
+            continue
+
+        if metadata.get("uid") != user["uid"]:
+            raise HTTPException(
+                409, "Unclaimed NOAH subscription. Activate it first."
+            )
+
+    saved = reserve_account_deletion(db.transaction(), ref)
+
+    if saved.get("accountDeleted"):
+        return {"success": True, "accountDeleted": True}
+
+    try:
+        sid = saved.get("stripeSubscriptionId")
+
+        if sid:
+            subscription = stripe_dict(
+                stripe.Subscription.retrieve(sid)
+            )
+
+            metadata = subscription.get("metadata") or {}
+
+            if (
+                metadata.get("uid") != user["uid"]
+                or metadata.get("app") != "noah-resume"
+            ):
+                raise HTTPException(403, "Ownership verification failed")
+
+            if subscription.get("status") not in (
+                "canceled", "incomplete_expired"
+            ):
+                updated = stripe.Subscription.modify(
+                    sid, cancel_at_period_end=True
+                )
+                ref.set({
+                    "deletionPending": False,
+                    "cancelAtPeriodEnd": True
+                }, merge=True)
+
+                sync_app_subscription(updated)
+
+                return {
+                    "success": True,
+                    "accountDeleted": False,
+                    "subscriptionCancellationScheduled": True,
+                    "message": "Subscription cancellation scheduled. "
+                               "Your paid access continues until the period ends. "
+                               "Return after expiration to close your membership."
+                }
+
+        ref.set({
+            "accountDeleted": True,
+            "deletionPending": False,
+            "subscriptionStatus": "canceled" if sid else "inactive",
+            "plan": "free",
+            "credits": 0,
+            "deletedAt": firestore.SERVER_TIMESTAMP
+        }, merge=True)
+
+        return {
+            "success": True,
+            "accountDeleted": True,
+            "subscriptionCancellationScheduled": bool(sid)
+        }
+
+    except Exception:
+        ref.set({"deletionPending": False}, merge=True)
+        raise
