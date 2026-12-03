@@ -162,19 +162,30 @@ async def stripe_webhook(request: Request):
     payload = await request.body()
     signature = request.headers.get("stripe-signature")
 
-    try:
-        event = stripe.Webhook.construct_event(
-            payload,
-            signature,
-            WEBHOOK_SECRET
-        )
+    event = None
 
-    except Exception as e:
-        raise HTTPException(
-            status_code=400,
-            detail=str(e)
-        )
+    if not signature:
+        raise HTTPException(400, "Missing Stripe signature")
 
+    for secret in (
+        WEBHOOK_SECRET,
+        os.getenv("NOAH_STRIPE_WEBHOOK_SECRET")
+    ):
+        if not secret:
+            continue
+
+        try:
+            event = stripe.Webhook.construct_event(
+                payload, signature, secret
+            )
+            break
+        except stripe.SignatureVerificationError:
+            continue
+        except ValueError:
+            raise HTTPException(400, "Invalid webhook payload")
+
+    if event is None:
+        raise HTTPException(400, "Invalid Stripe signature")
 
     if handle_app_event(event):
         return {"ok": True}
