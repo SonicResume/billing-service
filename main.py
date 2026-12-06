@@ -1755,3 +1755,77 @@ def admin_me(request: Request):
         "email": user.get("email"),
         "role": "admin"
     }
+
+
+# ADMIN BILLING OVERVIEW
+@app.get("/admin/overview")
+def admin_overview(request: Request):
+    require_admin(request)
+
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    month_start = now.replace(
+        day=1, hour=0, minute=0,
+        second=0, microsecond=0
+    )
+
+    try:
+        account = stripe.Account.retrieve()
+
+        revenue = {}
+        payment_count = 0
+
+        charges = stripe.Charge.list(
+            created={"gte": int(month_start.timestamp())},
+            limit=100
+        )
+
+        for charge in charges.auto_paging_iter():
+            if charge.status == "succeeded" and charge.paid:
+                currency = charge.currency.upper()
+                amount = charge.amount_captured - charge.amount_refunded
+
+                revenue[currency] = revenue.get(currency, 0) + amount
+                payment_count += 1
+
+        active = sum(
+            1 for _ in stripe.Subscription.list(
+                status="active", limit=100
+            ).auto_paging_iter()
+        )
+
+        trialing = sum(
+            1 for _ in stripe.Subscription.list(
+                status="trialing", limit=100
+            ).auto_paging_iter()
+        )
+
+        customers = sum(
+            1 for _ in stripe.Customer.list(
+                limit=100
+            ).auto_paging_iter()
+        )
+
+        key = stripe.api_key or ""
+
+        return {
+            "stripe_connected": True,
+            "stripe_mode": (
+                "live" if key.startswith(("sk_live_", "rk_live_"))
+                else "test" if key.startswith(("sk_test_", "rk_test_"))
+                else "unknown"
+            ),
+            "period_start": month_start.isoformat(),
+            "period_end": now.isoformat(),
+            "monthly_payments_minor_units": revenue,
+            "successful_payments": payment_count,
+            "active_subscriptions": active,
+            "trial_subscriptions": trialing,
+            "total_customers": customers
+        }
+
+    except stripe.StripeError:
+        raise HTTPException(
+            502, "Unable to retrieve Stripe billing data"
+        )
