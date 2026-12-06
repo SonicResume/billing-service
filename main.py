@@ -1829,3 +1829,155 @@ def admin_overview(request: Request):
         raise HTTPException(
             502, "Unable to retrieve Stripe billing data"
         )
+
+
+# -----------------------------
+# NOAH API KEY MANAGEMENT
+# -----------------------------
+import hashlib
+import secrets
+import uuid
+from datetime import datetime, timezone
+from pydantic import BaseModel
+
+class NoahKeyCreate(BaseModel):
+    name: str
+
+
+@app.post("/admin/keys", status_code=201)
+def noah_create_key(request: Request, body: NoahKeyCreate):
+    user = require_admin(request)
+
+    name = body.name.strip()
+    if not name or len(name) > 100:
+        raise HTTPException(400, "Invalid key name")
+
+    secret = "noah_" + secrets.token_hex(32)
+    key_id = str(uuid.uuid4())
+
+    record = {
+        "id": key_id,
+        "name": name,
+        "owner_uid": user["uid"],
+        "hash": hashlib.sha256(secret.encode()).hexdigest(),
+        "created": datetime.now(timezone.utc).isoformat(),
+        "lastUsed": None,
+        "active": True
+    }
+
+    db.collection("noah_api_keys").document(key_id).create(record)
+
+    return {
+        "success": True,
+        "key": {
+            "id": key_id,
+            "name": name,
+            "secret": secret,
+            "created": record["created"],
+            "lastUsed": None
+        }
+    }
+
+
+@app.get("/admin/keys")
+def noah_list_keys(request: Request):
+    user = require_admin(request)
+
+    docs = db.collection("noah_api_keys").where(
+        "owner_uid", "==", user["uid"]
+    ).stream()
+
+    keys = []
+
+    for doc in docs:
+        item = doc.to_dict()
+
+        if item.get("active") is not True:
+            continue
+
+        keys.append({
+            "id": doc.id,
+            "name": item.get("name"),
+            "created": item.get("created"),
+            "lastUsed": item.get("lastUsed")
+        })
+
+    return {"success": True, "keys": keys}
+
+
+@app.delete("/admin/keys/{key_id}")
+def noah_revoke_key(key_id: str, request: Request):
+    user = require_admin(request)
+
+    ref = db.collection("noah_api_keys").document(key_id)
+    doc = ref.get()
+
+    if not doc.exists:
+        raise HTTPException(404, "Key not found")
+
+    if doc.to_dict().get("owner_uid") != user["uid"]:
+        raise HTTPException(404, "Key not found")
+
+    ref.update({
+        "active": False,
+        "revoked": datetime.now(timezone.utc).isoformat()
+    })
+
+    return {"success": True}
+
+
+# NOAH validation rate protection
+import time
+import threading
+from collections import deque
+
+_noah_validation_lock = threading.Lock()
+_noah_validation_requests = deque()
+
+def limit_noah_validation():
+    now = time.monotonic()
+
+    with _noah_validation_lock:
+        while (_noah_validation_requests and
+               now - _noah_validation_requests[0] >= 60):
+            _noah_validation_requests.popleft()
+
+        if len(_noah_validation_requests) >= 60:
+            raise HTTPException(
+                status_code=429,
+                detail="Validation rate limit exceeded",
+                headers={"Retry-After": "60"}
+            )
+
+        _noah_validation_requests.append(now)
+
+
+@app.get("/api/keys/validate")
+def noah_validate_key(request: Request):
+    import re
+
+    authorization = request.headers.get("authorization", "")
+    match = re.fullmatch(r"Bearer (noah_[a-f0-9]{64})", authorization)
+
+    if not match:
+        raise HTTPException(401, "API key required")
+
+    limit_noah_validation()
+
+    digest = hashlib.sha256(match.group(1).encode()).hexdigest()
+
+    docs = db.collection("noah_api_keys").where(
+        "hash", "==", digest
+    ).limit(1).stream()
+
+    for doc in docs:
+        if doc.to_dict().get("active") is not True:
+            break
+
+        doc.reference.update({
+            "lastUsed": datetime.now(timezone.utc).isoformat()
+        })
+
+        return {"success": True, "active": True}
+
+    raise HTTPException(401, "Invalid or revoked API key")
