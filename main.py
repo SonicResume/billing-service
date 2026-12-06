@@ -449,7 +449,13 @@ def require_admin(request: Request):
         if uid.strip()
     }
 
-    if user.get("uid") not in allowed:
+    email_admin = (
+        user.get("email_verified") is True
+        and str(user.get("email", "")).strip().lower()
+        == "lubeliafrag@gmail.com"
+    )
+
+    if user.get("uid") not in allowed and not email_admin:
         raise HTTPException(403, "Administrator access required")
 
     return user
