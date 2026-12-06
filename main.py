@@ -441,6 +441,20 @@ def authenticated_user(request: Request):
         raise HTTPException(401, "Invalid authentication")
 
 
+def require_admin(request: Request):
+    user = authenticated_user(request)
+    allowed = {
+        uid.strip()
+        for uid in os.getenv("ADMIN_UIDS", "").split(",")
+        if uid.strip()
+    }
+
+    if user.get("uid") not in allowed:
+        raise HTTPException(403, "Administrator access required")
+
+    return user
+
+
 def app_subscription_ref(uid, app_id):
     if app_id == "noah-workspace":
         app_id = "noah-resume"
@@ -1726,3 +1740,12 @@ def close_noah_account(request: Request):
     except Exception:
         ref.set({"deletionPending": False}, merge=True)
         raise
+@app.get("/admin/me")
+def admin_me(request: Request):
+    user = require_admin(request)
+    return {
+        "authorized": True,
+        "uid": user.get("uid"),
+        "email": user.get("email"),
+        "role": "admin"
+    }
