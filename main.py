@@ -423,7 +423,8 @@ from firebase_admin import auth as firebase_auth
 APP_URLS = {
     "noah-resume": "https://noah-resume.vercel.app",
     "scamcheck": "https://srg-scam-check-u12f.vercel.app",
-    "noah-workspace": "https://noah.sonicresume.com"
+    "noah-workspace": "https://noah.sonicresume.com",
+    "noah-commerce": "https://noah-commerce.vercel.app"
 }
 
 
@@ -1758,6 +1759,73 @@ def admin_me(request: Request):
 
 
 # ADMIN BILLING OVERVIEW
+
+@app.get("/admin/product-stats")
+def admin_product_stats(request: Request):
+    require_admin(request)
+
+    products = {
+        app_id: {
+            "active_subscriptions": 0,
+            "trial_subscriptions": 0,
+            "past_due_subscriptions": 0,
+            "customers": set()
+        }
+        for app_id in APP_URLS
+    }
+
+    products["workspace-resume-shared"] = {
+        "active_subscriptions": 0,
+        "trial_subscriptions": 0,
+        "past_due_subscriptions": 0,
+        "customers": set()
+    }
+
+    products["unassigned"] = {
+        "active_subscriptions": 0,
+        "trial_subscriptions": 0,
+        "past_due_subscriptions": 0,
+        "customers": set()
+    }
+
+    try:
+        subscriptions = stripe.Subscription.list(
+            status="all", limit=100
+        )
+
+        for sub in subscriptions.auto_paging_iter():
+            metadata = sub.metadata or {}
+            app_id = metadata.get("app", "unassigned")
+
+            if app_id == "noah-resume":
+                app_id = "workspace-resume-shared"
+
+            if app_id not in products:
+                app_id = "unassigned"
+
+            row = products[app_id]
+
+            if sub.status == "active":
+                row["active_subscriptions"] += 1
+            elif sub.status == "trialing":
+                row["trial_subscriptions"] += 1
+            elif sub.status == "past_due":
+                row["past_due_subscriptions"] += 1
+
+            if sub.customer:
+                row["customers"].add(str(sub.customer))
+
+        for row in products.values():
+            row["customers"] = len(row["customers"])
+
+        return {"products": products}
+
+    except stripe.StripeError:
+        raise HTTPException(
+            502, "Unable to retrieve product statistics"
+        )
+
+
 @app.get("/admin/overview")
 def admin_overview(request: Request):
     require_admin(request)
