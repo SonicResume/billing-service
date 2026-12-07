@@ -2151,3 +2151,48 @@ def nc_remove_product(product_id: str, request: Request):
     db.collection("nc_products").document(product_id).delete()
 
     return {"success": True}
+
+
+@app.post("/admin/products/import")
+def nc_import_products(request: Request, body: list[NCProduct]):
+    require_admin(request)
+
+    if not body or len(body) > 100:
+        raise HTTPException(400, "Invalid inventory size")
+
+    records = [nc_product_data(item) for item in body]
+    names = [item["name"].casefold() for item in records]
+
+    if len(names) != len(set(names)):
+        raise HTTPException(400, "Duplicate product names")
+
+    collection = db.collection("nc_products")
+    marker = db.collection("nc_internal").document("inventory_import")
+
+    @firestore.transactional
+    def import_once(transaction):
+        if marker.get(transaction=transaction).exists:
+            raise HTTPException(409, "Inventory already imported")
+
+        existing = list(collection.stream(transaction=transaction))
+
+        if existing:
+            raise HTTPException(409, "Inventory is not empty")
+
+        for record in records:
+            ref = collection.document(str(uuid.uuid4()))
+            transaction.create(ref, record)
+
+        transaction.create(marker, {
+            "completed": True,
+            "count": len(records)
+        })
+
+        return len(records)
+
+    count = import_once(db.transaction())
+
+    return {
+        "success": True,
+        "imported": count
+    }
