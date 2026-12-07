@@ -1981,3 +1981,68 @@ def noah_validate_key(request: Request):
         return {"success": True, "active": True}
 
     raise HTTPException(401, "Invalid or revoked API key")
+
+
+@app.post("/admin/keys/{key_id}/rotate")
+def noah_rotate_key(key_id: str, request: Request):
+    user = require_admin(request)
+    collection = db.collection("noah_api_keys")
+    old_ref = collection.document(key_id)
+
+    secret = "noah_" + secrets.token_hex(32)
+    new_id = str(uuid.uuid4())
+    new_ref = collection.document(new_id)
+    now = datetime.now(timezone.utc).isoformat()
+
+    @firestore.transactional
+    def rotate(transaction):
+        old = old_ref.get(transaction=transaction)
+
+        if not old.exists:
+            raise HTTPException(404, "Key not found")
+
+        record = old.to_dict()
+
+        if record.get("owner_uid") != user["uid"]:
+            raise HTTPException(404, "Key not found")
+
+        if record.get("active") is not True:
+            raise HTTPException(409, "Key is already revoked")
+
+        replacement = {
+            "id": new_id,
+            "name": record["name"],
+            "owner_uid": user["uid"],
+            "hash": hashlib.sha256(secret.encode()).hexdigest(),
+            "created": now,
+            "lastUsed": None,
+            "active": True,
+            "rotated_from": key_id
+        }
+
+        transaction.create(new_ref, replacement)
+        transaction.update(old_ref, {
+            "active": False,
+            "revoked": now,
+            "replaced_by": new_id
+        })
+
+        return replacement
+
+    replacement = rotate(db.transaction())
+
+    from fastapi.responses import JSONResponse
+
+    return JSONResponse(
+        headers={"Cache-Control": "no-store"},
+        content={
+            "success": True,
+            "key": {
+                "id": new_id,
+                "name": replacement["name"],
+                "secret": secret,
+                "created": now,
+                "lastUsed": None
+            }
+        }
+    )
