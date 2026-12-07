@@ -604,7 +604,7 @@ def release_checkout(transaction, ref, reservation):
 def cancel_app_subscription(app_id: str, request: Request):
     user = authenticated_user(request)
 
-    if app_id != "scamcheck":
+    if app_id not in ("scamcheck", "noah-commerce"):
         raise HTTPException(400, "Unsupported application")
 
     ref = app_subscription_ref(user["uid"], app_id)
