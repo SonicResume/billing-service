@@ -2046,3 +2046,108 @@ def noah_rotate_key(key_id: str, request: Request):
             }
         }
     )
+
+
+# ---------------- NC PRODUCT MANAGEMENT ----------------
+
+from pydantic import BaseModel
+from urllib.parse import urlsplit
+import uuid
+
+class NCProduct(BaseModel):
+    name: str
+    description: str = ""
+    url: str = ""
+    github: str = ""
+    vercel: str = ""
+    status: str = "Needs work"
+    notes: str = ""
+
+def nc_product_data(body: NCProduct):
+    data = body.model_dump()
+    data = {k: v.strip() for k, v in data.items()}
+
+    if not data["name"] or len(data["name"]) > 100:
+        raise HTTPException(400, "Invalid product name")
+
+    if data["status"] not in (
+        "Ready", "Needs work",
+        "Under development", "Maintenance"
+    ):
+        raise HTTPException(400, "Invalid status")
+
+    for field in ("url", "github", "vercel"):
+        value = data[field]
+        if value:
+            try:
+                parsed = urlsplit(value)
+                valid = (
+                    parsed.scheme == "https"
+                    and bool(parsed.hostname)
+                    and not parsed.username
+                    and not parsed.password
+                    and len(value) <= 2048
+                    and not any(c.isspace() for c in value)
+                )
+            except ValueError:
+                valid = False
+
+            if not valid:
+                raise HTTPException(400, "Invalid " + field)
+
+    if len(data["description"]) > 500:
+        raise HTTPException(400, "Description too long")
+
+    if len(data["notes"]) > 5000:
+        raise HTTPException(400, "Notes too long")
+
+    return data
+
+@app.get("/admin/products")
+def nc_list_products(request: Request):
+    require_admin(request)
+    products = [
+        {**doc.to_dict(), "id": doc.id}
+        for doc in db.collection("nc_products").stream()
+    ]
+    products.sort(key=lambda p: p.get("name", "").lower())
+    return {"success": True, "products": products}
+
+@app.post("/admin/products", status_code=201)
+def nc_add_product(request: Request, body: NCProduct):
+    require_admin(request)
+    data = nc_product_data(body)
+    product_id = str(uuid.uuid4())
+
+    db.collection("nc_products").document(product_id).create(data)
+
+    return {
+        "success": True,
+        "product": {**data, "id": product_id}
+    }
+
+@app.put("/admin/products/{product_id}")
+def nc_edit_product(
+    product_id: str, request: Request, body: NCProduct
+):
+    require_admin(request)
+    data = nc_product_data(body)
+    ref = db.collection("nc_products").document(product_id)
+
+    if not ref.get().exists:
+        raise HTTPException(404, "Product not found")
+
+    ref.update(data)
+
+    return {
+        "success": True,
+        "product": {**data, "id": product_id}
+    }
+
+@app.delete("/admin/products/{product_id}")
+def nc_remove_product(product_id: str, request: Request):
+    require_admin(request)
+
+    db.collection("nc_products").document(product_id).delete()
+
+    return {"success": True}
