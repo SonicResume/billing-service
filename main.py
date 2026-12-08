@@ -797,7 +797,7 @@ async def create_app_checkout(app_id: str, request: Request):
     email = user.get("email")
     uid = user["uid"]
 
-    if not email:
+    if not email and app_id != "noah-commerce":
         raise HTTPException(400, "Account email required")
 
     if app_id != "noah-commerce" and not user.get("email_verified"):
@@ -851,7 +851,7 @@ async def create_app_checkout(app_id: str, request: Request):
         "app": app_id,
         "price_id": price_id,
         "plan": PRICE_MAP[price_id]["plan"],
-        "email": email
+        "email": email or ""
     }
 
     checkout_key = reserve_app_checkout(
@@ -866,7 +866,7 @@ async def create_app_checkout(app_id: str, request: Request):
         idempotency_key=checkout_key,
         mode="subscription",
         payment_method_types=["card"],
-        customer_email=email,
+        **({"customer_email": email} if email else {}),
         client_reference_id=uid,
         line_items=[
             {"price": price_id, "quantity": 1}
