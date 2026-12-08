@@ -58,6 +58,7 @@ db = firestore.client()
 # PLANS
 # -----------------------------
 PRICE_MAP = {
+    "price_1UkJyaPE4wCsfg735ub4BPlF": {"plan": "pro", "credits": 150},
 
     "price_1TbF9BPE4wCsfg732ScUJfmc": {
         "plan": "pro",
@@ -780,14 +781,16 @@ async def create_app_checkout(app_id: str, request: Request):
     price_id = data.get("price_id")
 
     if app_id == "noah-commerce":
-        price_id = "price_1TbF9BPE4wCsfg732ScUJfmc"
+        price_id = "price_1UkJyaPE4wCsfg735ub4BPlF"
+    elif price_id == "price_1UkJyaPE4wCsfg735ub4BPlF":
+        raise HTTPException(400, "Price not available for this application")
 
     if price_id not in PRICE_MAP:
         raise HTTPException(400, "Invalid subscription price")
 
     if (
         app_id == "noah-commerce"
-        and price_id != "price_1TbF9BPE4wCsfg732ScUJfmc"
+        and price_id != "price_1UkJyaPE4wCsfg735ub4BPlF"
     ):
         raise HTTPException(
             400,
