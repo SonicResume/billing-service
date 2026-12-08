@@ -823,10 +823,19 @@ async def create_app_checkout(app_id: str, request: Request):
 
         if previous.status == "open":
             if pending.get("pendingPriceId") != price_id:
-                raise HTTPException(
-                    409, "Complete your pending checkout first"
-                )
-            return {"url": previous.url}
+                if (
+                    app_id == "noah-commerce"
+                    and previous.payment_status == "unpaid"
+                    and previous.metadata.get("uid") == uid
+                    and previous.metadata.get("app") == app_id
+                ):
+                    previous = stripe.checkout.Session.expire(session_id)
+                else:
+                    raise HTTPException(
+                        409, "Complete your pending checkout first"
+                    )
+            else:
+                return {"url": previous.url}
 
         if previous.status == "complete":
             if previous.subscription:
