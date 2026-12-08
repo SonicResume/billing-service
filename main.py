@@ -533,6 +533,19 @@ def app_subscription(app_id: str, request: Request):
         )
         return data
 
+    if app_id == "noah-commerce":
+        data = doc.to_dict() or {}
+
+        if data.get("accountDeleted") or data.get("deletionPending"):
+            raise HTTPException(403, "Account unavailable")
+
+        data.setdefault("app", app_id)
+        data.setdefault("plan", "free")
+        data.setdefault("subscriptionStatus", "inactive")
+        data["uid"] = user["uid"]
+        data.pop("credits", None)
+        return data
+
     if doc.exists:
         return doc.to_dict()
 
