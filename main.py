@@ -769,6 +769,15 @@ async def create_app_checkout(app_id: str, request: Request):
     if price_id not in PRICE_MAP:
         raise HTTPException(400, "Invalid subscription price")
 
+    if (
+        app_id == "noah-commerce"
+        and price_id != "price_1TbF9BPE4wCsfg732ScUJfmc"
+    ):
+        raise HTTPException(
+            400,
+            "NOAH Commerce offers the $19 monthly Pro membership."
+        )
+
     email = user.get("email")
     uid = user["uid"]
 
@@ -847,7 +856,11 @@ async def create_app_checkout(app_id: str, request: Request):
         subscription_data={"metadata": metadata},
         success_url=(
             base_url +
-            "/dashboard?session_id={CHECKOUT_SESSION_ID}"
+            (
+                "/success?session_id={CHECKOUT_SESSION_ID}"
+                if app_id == "noah-commerce"
+                else "/dashboard?session_id={CHECKOUT_SESSION_ID}"
+            )
         ),
         cancel_url=base_url + "/pricing"
     )
