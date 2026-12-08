@@ -1332,6 +1332,44 @@ def scamcheck_billing_portal(request: Request):
     return {"url": session.url}
 
 
+@app.post("/apps/noah-commerce/portal")
+def commerce_billing_portal(request: Request):
+    user = authenticated_user(request)
+    ref = app_subscription_ref(user["uid"], "noah-commerce")
+    saved = ref.get().to_dict() or {}
+
+    if saved.get("accountDeleted") or saved.get("deletionPending"):
+        raise HTTPException(403, "Account closed")
+
+    subscription_id = saved.get("stripeSubscriptionId")
+    if not subscription_id:
+        raise HTTPException(404, "No subscription found")
+
+    subscription = stripe_dict(
+        stripe.Subscription.retrieve(subscription_id)
+    )
+
+    metadata = subscription.get("metadata") or {}
+
+    if (
+        metadata.get("uid") != user["uid"]
+        or metadata.get("app") != "noah-commerce"
+    ):
+        raise HTTPException(403, "Ownership verification failed")
+
+    configuration = os.getenv("COMMERCE_PORTAL_CONFIGURATION")
+    if not configuration:
+        raise HTTPException(503, "Billing portal not configured")
+
+    session = stripe.billing_portal.Session.create(
+        customer=subscription["customer"],
+        configuration=configuration,
+        return_url=APP_URLS["noah-commerce"] + "/account"
+    )
+
+    return {"url": session.url}
+
+
 # NOAH WORKSPACE COMMERCIAL BILLING
 
 def noah_owned_subscription(request):
