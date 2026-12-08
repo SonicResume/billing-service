@@ -779,6 +779,9 @@ async def create_app_checkout(app_id: str, request: Request):
     data = await request.json()
     price_id = data.get("price_id")
 
+    if app_id == "noah-commerce":
+        price_id = "price_1TbF9BPE4wCsfg732ScUJfmc"
+
     if price_id not in PRICE_MAP:
         raise HTTPException(400, "Invalid subscription price")
 
@@ -794,7 +797,10 @@ async def create_app_checkout(app_id: str, request: Request):
     email = user.get("email")
     uid = user["uid"]
 
-    if not email or not user.get("email_verified"):
+    if not email:
+        raise HTTPException(400, "Account email required")
+
+    if app_id != "noah-commerce" and not user.get("email_verified"):
         raise HTTPException(403, "Verified email required")
 
     existing = app_subscription_ref(uid, app_id).get()
@@ -875,7 +881,7 @@ async def create_app_checkout(app_id: str, request: Request):
                 else "/dashboard?session_id={CHECKOUT_SESSION_ID}"
             )
         ),
-        cancel_url=base_url + "/pricing"
+        cancel_url=base_url + ("/account" if app_id == "noah-commerce" else "/pricing")
     )
 
     app_subscription_ref(uid, app_id).set({
