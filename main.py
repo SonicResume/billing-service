@@ -1332,6 +1332,59 @@ def scamcheck_billing_portal(request: Request):
     return {"url": session.url}
 
 
+
+@app.post("/apps/noah-commerce/close-account")
+def close_commerce_account(request: Request):
+    import time
+
+    user = authenticated_user(request)
+
+    if time.time() - user.get("auth_time", 0) > 300:
+        raise HTTPException(403, "Please sign in again")
+
+    ref = app_subscription_ref(user["uid"], "noah-commerce")
+    saved = reserve_account_deletion(db.transaction(), ref)
+
+    if saved.get("accountDeleted"):
+        return {"success": True, "accountDeleted": True}
+
+    try:
+        sid = saved.get("stripeSubscriptionId")
+
+        if sid:
+            subscription = stripe_dict(
+                stripe.Subscription.retrieve(sid)
+            )
+
+            metadata = subscription.get("metadata") or {}
+
+            if (
+                metadata.get("uid") != user["uid"]
+                or metadata.get("app") != "noah-commerce"
+            ):
+                raise HTTPException(403, "Ownership verification failed")
+
+            if subscription.get("status") not in (
+                "canceled", "incomplete_expired"
+            ):
+                stripe.Subscription.cancel(sid)
+
+        ref.set({
+            "accountDeleted": True,
+            "deletionPending": False,
+            "subscriptionStatus": "canceled" if sid else "inactive",
+            "plan": "free",
+            "cancelAtPeriodEnd": False,
+            "deletedAt": firestore.SERVER_TIMESTAMP
+        }, merge=True)
+
+        return {"success": True, "accountDeleted": True}
+
+    except Exception:
+        ref.set({"deletionPending": False}, merge=True)
+        raise
+
+
 @app.post("/apps/noah-commerce/portal")
 def commerce_billing_portal(request: Request):
     user = authenticated_user(request)
