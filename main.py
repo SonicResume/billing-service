@@ -425,7 +425,8 @@ APP_URLS = {
     "noah-resume": "https://noah-resume.vercel.app",
     "scamcheck": "https://srg-scam-check-u12f.vercel.app",
     "noah-workspace": "https://noah.sonicresume.com",
-    "noah-commerce": "https://noah-commerce.vercel.app"
+    "noah-commerce": "https://noah-commerce.vercel.app",
+    "noah-translate": "https://noah-translations.vercel.app"
 }
 
 
@@ -532,6 +533,45 @@ def app_subscription(app_id: str, request: Request):
         data["freeCreditsRemaining"] = max(
             0, 20 - int(data.get("freeAuditsUsed", 0))
         )
+        return data
+
+    if app_id == "noah-translate":
+        data = doc.to_dict() or {}
+
+        if data.get("accountDeleted") or data.get("deletionPending"):
+            raise HTTPException(403, "Account unavailable")
+
+        if not doc.exists:
+            email = user.get("email")
+
+            if email and user.get("email_verified"):
+                records = list(
+                    db.collection("users")
+                    .where("email", "==", email)
+                    .limit(2)
+                    .stream()
+                )
+
+                if len(records) > 1:
+                    raise HTTPException(
+                        409, "Account records require reconciliation"
+                    )
+
+                if records:
+                    legacy = records[0].to_dict() or {}
+
+                    for field in (
+                        "plan", "credits", "dailyScans",
+                        "dailyLimit", "remaining",
+                        "subscriptionStatus"
+                    ):
+                        if field in legacy:
+                            data[field] = legacy[field]
+
+        data.setdefault("app", app_id)
+        data.setdefault("plan", "free")
+        data.setdefault("credits", 0)
+        data.setdefault("subscriptionStatus", "unknown")
         return data
 
     if app_id == "noah-commerce":
@@ -2399,3 +2439,34 @@ def nc_import_products(request: Request, body: list[NCProduct]):
         "success": True,
         "imported": count
     }
+
+
+@app.post("/apps/noah-translate/close-account")
+def close_translate_account(request: Request):
+    import time
+
+    user = authenticated_user(request)
+
+    if time.time() - user.get("auth_time", 0) > 300:
+        raise HTTPException(403, "Please sign in again")
+
+    ref = app_subscription_ref(user["uid"], "noah-translate")
+    saved = reserve_account_deletion(db.transaction(), ref)
+
+    if saved.get("accountDeleted"):
+        return {"success": True, "accountDeleted": True}
+
+    try:
+        ref.set({
+            "accountDeleted": True,
+            "deletionPending": False,
+            "deletedAt": firestore.SERVER_TIMESTAMP
+        }, merge=True)
+
+        return {"success": True, "accountDeleted": True}
+
+    except Exception:
+        ref.set({"deletionPending": False}, merge=True)
+        raise
+
+
