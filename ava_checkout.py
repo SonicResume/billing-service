@@ -267,6 +267,44 @@ def register_ava_checkout(app, stripe, db, firestore):
 
         return {"url": session.url}
 
+
+    @firestore.transactional
+    def consume_free(transaction, ref):
+        record = ref.get(transaction=transaction).to_dict() or {}
+        used = int(record.get("messagesUsed", 0))
+
+        if used >= 10:
+            raise HTTPException(402, "Free message limit reached")
+
+        transaction.set(
+            ref,
+            {"messagesUsed": used + 1},
+            merge=True
+        )
+
+        return 9 - used
+
+    @app.post("/ava/v1/consume")
+    def consume(data: AccountRequest, request: Request):
+        authorize(request)
+
+        uid = account_id(data.user_id)
+        record = account_ref(uid).get().to_dict() or {}
+
+        access, _, _ = inspect_payment(uid, record)
+
+        if access["active"]:
+            return {"allowed": True, "plan": access["plan"]}
+
+        ref = db.collection("ava_usage").document(uid)
+        remaining = consume_free(db.transaction(), ref)
+
+        return {
+            "allowed": True,
+            "plan": "free",
+            "remaining": remaining
+        }
+
     def handle_ava_event(event):
         obj = event.data.object
         metadata = obj.get("metadata") or {}
