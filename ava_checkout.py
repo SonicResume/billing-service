@@ -141,7 +141,12 @@ def register_ava_checkout(app, stripe, db, firestore):
             raise HTTPException(409, "Invalid subscription price")
 
         payment["subscription_status"] = subscription.status
+
         access = calculate_access(plan, payment)
+        access["cancelAtPeriodEnd"] = bool(
+            subscription.get("cancel_at_period_end")
+        )
+        access["subscriptionStatus"] = subscription.status
 
         replaceable = subscription.status in (
             "canceled", "incomplete_expired"
@@ -303,6 +308,31 @@ def register_ava_checkout(app, stripe, db, firestore):
             "allowed": True,
             "plan": "free",
             "remaining": remaining
+        }
+
+
+    @app.post("/ava/v1/cancel")
+    def cancel(data: AccountRequest, request: Request):
+        authorize(request)
+
+        uid = account_id(data.user_id)
+        record = account_ref(uid).get().to_dict() or {}
+        access, session, _ = inspect_payment(uid, record)
+
+        if not session or session.mode != "subscription":
+            raise HTTPException(409, "No recurring subscription")
+
+        if not session.subscription:
+            raise HTTPException(409, "No subscription found")
+
+        subscription = stripe.Subscription.modify(
+            session.subscription,
+            cancel_at_period_end=True
+        )
+
+        return {
+            "ok": True,
+            "cancelAtPeriodEnd": subscription.cancel_at_period_end
         }
 
     def handle_ava_event(event):
