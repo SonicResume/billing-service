@@ -157,6 +157,12 @@ def save_event(event_id):
 # -----------------------------
 # STRIPE WEBHOOK
 # -----------------------------
+
+from ava_checkout import register_ava_checkout
+
+register_ava_checkout(app, stripe)
+
+
 @app.post("/stripe-webhook")
 async def stripe_webhook(request: Request):
 
