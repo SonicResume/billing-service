@@ -160,7 +160,7 @@ def save_event(event_id):
 
 from ava_checkout import register_ava_checkout
 
-register_ava_checkout(app, stripe)
+handle_ava_event = register_ava_checkout(app, stripe, db, firestore)
 
 
 @app.post("/stripe-webhook")
@@ -209,6 +209,9 @@ async def stripe_webhook(request: Request):
     if event is None:
         logger.error("Stripe webhook: all signature checks failed")
         raise HTTPException(400, "Invalid Stripe signature")
+
+    if handle_ava_event(event):
+        return {"ok": True}
 
     if handle_app_event(event):
         return {"ok": True}
