@@ -43,8 +43,14 @@ def validate_price(plan_key, price):
         if (
             price["type"] != "recurring"
             or not recurring
-            or recurring["interval"] != plan["interval"]
-            or recurring["interval_count"] != 1
+            or (
+                (recurring["interval"], recurring["interval_count"])
+                not in (
+                    {("year", 1), ("month", 12)}
+                    if plan_key == "annual"
+                    else {("month", 1)}
+                )
+            )
         ):
             raise ValueError("Incorrect AVA subscription interval")
 
