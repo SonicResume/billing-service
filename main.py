@@ -907,7 +907,7 @@ async def create_app_checkout(app_id: str, request: Request):
             )
 
     base_url = (
-        "https://noah-ai-write-q80ujkpjn-sonic-resume.vercel.app"
+        "https://noah-ai-write.vercel.app"
         if writer_checkout else APP_URLS[app_id]
     )
 
