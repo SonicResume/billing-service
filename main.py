@@ -819,6 +819,10 @@ async def create_app_checkout(app_id: str, request: Request):
 
     data = await request.json()
     price_id = data.get("price_id")
+    writer_checkout = (
+        app_id == "noah-resume"
+        and data.get("client") == "noah-ai-writer"
+    )
 
     if app_id == "noah-commerce":
         price_id = "price_1UkJyaPE4wCsfg735ub4BPlF"
@@ -893,7 +897,10 @@ async def create_app_checkout(app_id: str, request: Request):
                 db.transaction(), ref, reservation
             )
 
-    base_url = APP_URLS[app_id]
+    base_url = (
+        "https://noah-ai-write-q80ujkpjn-sonic-resume.vercel.app"
+        if writer_checkout else APP_URLS[app_id]
+    )
 
     if app_id == "noah-workspace":
         app_id = "noah-resume"
@@ -929,7 +936,7 @@ async def create_app_checkout(app_id: str, request: Request):
             base_url +
             (
                 "/success?session_id={CHECKOUT_SESSION_ID}"
-                if app_id == "noah-commerce"
+                if app_id == "noah-commerce" or writer_checkout
                 else "/dashboard?session_id={CHECKOUT_SESSION_ID}"
             )
         ),
