@@ -514,6 +514,277 @@ def scamcheck_consume_credit(request: Request):
     return consume_scamcheck_credit(db.transaction(), ref)
 
 
+
+@firestore.transactional
+def consume_writer_credit(transaction, ref, request_id, action):
+    import time
+
+    operation = ref.collection("writerOperations").document(request_id)
+    data = ref.get(transaction=transaction).to_dict() or {}
+    previous = operation.get(transaction=transaction).to_dict()
+
+    if action == "refund":
+        if not previous:
+            return {"refunded": False}
+
+        if previous.get("status") == "refunded":
+            return {"refunded": True}
+
+        if previous.get("status") != "reserved":
+            raise HTTPException(409, "Operation already finalized")
+
+        if data.get("writerCreditPeriod") == previous.get("period"):
+            transaction.update(ref, {
+                "writerCreditsUsed": max(
+                    0, int(data.get("writerCreditsUsed", 0)) - 1
+                )
+            })
+
+        transaction.update(operation, {"status": "refunded"})
+        return {"refunded": True}
+
+    if action == "commit":
+        if not previous:
+            raise HTTPException(404, "Reservation not found")
+
+        if previous.get("status") == "refunded":
+            raise HTTPException(409, "Reservation refunded")
+
+        transaction.update(operation, {"status": "committed"})
+        return {"committed": True}
+
+    if data.get("accountDeleted") or data.get("deletionPending"):
+        raise HTTPException(403, "Account unavailable")
+
+    if data.get("subscriptionStatus") not in ("active", "trialing"):
+        raise HTTPException(403, "Active subscription required")
+
+    limits = {"pro": 150, "business": 500, "premium": 999999}
+    limit = limits.get(data.get("plan"))
+
+    if limit is None:
+        raise HTTPException(403, "Invalid membership")
+
+    start = int(data.get("currentPeriodStart") or 0)
+    end = int(data.get("currentPeriodEnd") or 0)
+
+    if not start or not start <= time.time() < end:
+        raise HTTPException(503, "Billing period requires synchronization")
+
+    used = 0
+    if data.get("writerCreditPeriod") == start:
+        used = int(data.get("writerCreditsUsed", 0))
+
+    if previous:
+        if (
+            previous.get("status") != "reserved"
+            or previous.get("period") != start
+        ):
+            raise HTTPException(409, "Operation already finalized")
+
+        return {
+            "allowed": True,
+            "remaining": max(0, limit - used)
+        }
+
+    if used >= limit:
+        raise HTTPException(402, "Monthly AI credits exhausted")
+
+    transaction.set(ref, {
+        "writerCreditPeriod": start,
+        "writerCreditsUsed": used + 1
+    }, merge=True)
+
+    transaction.set(operation, {
+        "status": "reserved",
+        "period": start,
+        "createdAt": firestore.SERVER_TIMESTAMP
+    })
+
+    return {
+        "allowed": True,
+        "limit": limit,
+        "remaining": limit - used - 1
+    }
+
+
+def require_writer_service(request: Request):
+    import re
+    import hashlib
+
+    key = request.headers.get("X-NOAH-Writer-API-Key", "")
+
+    if not re.fullmatch(r"noah_[a-f0-9]{64}", key):
+        raise HTTPException(401, "Writer API key required")
+
+    digest = hashlib.sha256(key.encode()).hexdigest()
+
+    docs = db.collection("noah_api_keys").where(
+        "hash", "==", digest
+    ).limit(1).stream()
+
+    for doc in docs:
+        data = doc.to_dict()
+
+        if (
+            data.get("active") is True
+            and data.get("name", "").strip().rstrip(".") == "NOAH AI Writer"
+        ):
+            return
+
+    raise HTTPException(403, "Invalid Writer API key")
+
+
+@firestore.transactional
+def save_writer_period(transaction, ref, expected, start, end):
+    current = ref.get(transaction=transaction).to_dict() or {}
+
+    for field in (
+        "stripeSubscriptionId", "priceId", "plan",
+        "subscriptionStatus", "currentPeriodStart",
+        "currentPeriodEnd", "updatedAt"
+    ):
+        if current.get(field) != expected.get(field):
+            raise HTTPException(503, "Subscription changed; retry")
+
+    if (
+        current.get("accountDeleted")
+        or current.get("deletionPending")
+        or current.get("checkoutReservation")
+    ):
+        raise HTTPException(403, "Account unavailable")
+
+    transaction.update(ref, {
+        "currentPeriodStart": start,
+        "currentPeriodEnd": end
+    })
+
+
+def ensure_writer_period(ref, uid):
+    import time
+
+    data = ref.get().to_dict() or {}
+
+    if (
+        data.get("accountDeleted")
+        or data.get("deletionPending")
+        or data.get("checkoutReservation")
+    ):
+        raise HTTPException(403, "Account unavailable")
+
+    if data.get("subscriptionStatus") not in ("active", "trialing"):
+        raise HTTPException(403, "Active subscription required")
+
+    start = int(data.get("currentPeriodStart") or 0)
+    end = int(data.get("currentPeriodEnd") or 0)
+
+    if start and start <= time.time() < end:
+        return
+
+    sid = data.get("stripeSubscriptionId")
+
+    if not sid:
+        raise HTTPException(403, "Subscription unavailable")
+
+    try:
+        sub = stripe_dict(stripe.Subscription.retrieve(sid))
+    except Exception:
+        raise HTTPException(503, "Stripe synchronization unavailable")
+
+    metadata = sub.get("metadata") or {}
+    items = sub.get("items", {}).get("data", [])
+
+    if (
+        sub.get("id") != sid
+        or metadata.get("uid") != uid
+        or metadata.get("app") not in ("noah-resume", "noah-workspace")
+        or sub.get("status") not in ("active", "trialing")
+        or len(items) != 1
+    ):
+        raise HTTPException(403, "Subscription verification failed")
+
+    price = items[0]["price"]["id"]
+
+    if (
+        price != data.get("priceId")
+        or PRICE_MAP.get(price, {}).get("plan") != data.get("plan")
+    ):
+        raise HTTPException(503, "Subscription requires synchronization")
+
+    start = int(
+        items[0].get("current_period_start")
+        or sub.get("current_period_start") or 0
+    )
+
+    end = int(
+        items[0].get("current_period_end")
+        or sub.get("current_period_end") or 0
+    )
+
+    if not start or not start <= time.time() < end:
+        raise HTTPException(503, "Invalid billing period")
+
+    save_writer_period(
+        db.transaction(), ref, data, start, end
+    )
+
+
+def recover_writer_reservations(ref):
+    from datetime import datetime, timezone, timedelta
+
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=15)
+
+    operations = (
+        ref.collection("writerOperations")
+        .where("status", "==", "reserved")
+        .limit(100)
+        .stream()
+    )
+
+    for operation in operations:
+        data = operation.to_dict()
+        created = data.get("createdAt")
+
+        if created and created < cutoff:
+            try:
+                consume_writer_credit(
+                    db.transaction(),
+                    ref,
+                    operation.id,
+                    "refund"
+                )
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
+
+
+@app.post("/apps/noah-writer/consume-credit")
+def writer_consume_credit(request: Request):
+    import re
+
+    require_writer_service(request)
+    user = authenticated_user(request)
+
+    request_id = request.headers.get("X-Writer-Request-ID", "")
+    action = request.headers.get("X-Writer-Action", "")
+
+    if not re.fullmatch(r"[a-f0-9-]{36}", request_id):
+        raise HTTPException(400, "Invalid request ID")
+
+    if action not in ("reserve", "refund", "commit"):
+        raise HTTPException(400, "Invalid credit action")
+
+    ref = app_subscription_ref(user["uid"], "noah-resume")
+
+    if action == "reserve":
+        ensure_writer_period(ref, user["uid"])
+        recover_writer_reservations(ref)
+
+    return consume_writer_credit(
+        db.transaction(), ref, request_id, action
+    )
+
+
 @app.get("/apps/{app_id}/subscription")
 def app_subscription(app_id: str, request: Request):
     user = authenticated_user(request)
@@ -1033,6 +1304,20 @@ def sync_app_subscription(subscription):
         ),
         "updatedAt": firestore.SERVER_TIMESTAMP
     }
+
+    if app_id in ("noah-resume", "noah-workspace"):
+        period_start = (
+            items[0].get("current_period_start")
+            or subscription.get("current_period_start")
+        )
+        period_end = (
+            items[0].get("current_period_end")
+            or subscription.get("current_period_end")
+        )
+
+        if period_start and period_end:
+            values["currentPeriodStart"] = int(period_start)
+            values["currentPeriodEnd"] = int(period_end)
 
     save_app_subscription(
         db.transaction(),
