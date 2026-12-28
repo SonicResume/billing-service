@@ -57,6 +57,12 @@ db = firestore.client()
 # -----------------------------
 # PLANS
 # -----------------------------
+WRITER_PRICE_MAP = {
+    "price_1UrV2xPE4wCsfg73GYyUFa8F": {"plan": "pro", "credits": 150},
+    "price_1UrV6yPE4wCsfg73v2btA5Le": {"plan": "business", "credits": 500},
+    "price_1UrV84PE4wCsfg73BufS9XQj": {"plan": "premium", "credits": 999999}
+}
+
 PRICE_MAP = {
     "price_1UkJyaPE4wCsfg735ub4BPlF": {"plan": "pro", "credits": 150},
 
@@ -431,6 +437,7 @@ def verify_payment(session_id: str):
 from firebase_admin import auth as firebase_auth
 
 APP_URLS = {
+    "noah-ai-writer": "https://noah-ai-write.vercel.app",
     "noah-resume": "https://noah-resume.vercel.app",
     "scamcheck": "https://srg-scam-check-u12f.vercel.app",
     "noah-workspace": "https://noah.sonicresume.com",
@@ -1109,7 +1116,9 @@ async def create_app_checkout(app_id: str, request: Request):
     elif price_id == "price_1UkJyaPE4wCsfg735ub4BPlF":
         raise HTTPException(400, "Price not available for this application")
 
-    if price_id not in PRICE_MAP:
+    price_map = WRITER_PRICE_MAP if app_id == "noah-ai-writer" else PRICE_MAP
+
+    if price_id not in price_map:
         raise HTTPException(400, "Invalid subscription price")
 
     if (
@@ -1189,7 +1198,7 @@ async def create_app_checkout(app_id: str, request: Request):
         "uid": uid,
         "app": app_id,
         "price_id": price_id,
-        "plan": PRICE_MAP[price_id]["plan"],
+        "plan": price_map[price_id]["plan"],
         "email": email or ""
     }
 
@@ -1216,11 +1225,11 @@ async def create_app_checkout(app_id: str, request: Request):
             base_url +
             (
                 "/success?session_id={CHECKOUT_SESSION_ID}"
-                if app_id == "noah-commerce" or writer_checkout
+                if app_id in ("noah-commerce", "noah-ai-writer") or writer_checkout
                 else "/dashboard?session_id={CHECKOUT_SESSION_ID}"
             )
         ),
-        cancel_url=base_url + ("/account" if app_id == "noah-commerce" else "/pricing")
+        cancel_url=base_url + ("/dashboard" if app_id == "noah-ai-writer" else "/account" if app_id == "noah-commerce" else "/pricing")
     )
 
     app_subscription_ref(uid, app_id).set({
@@ -1291,12 +1300,14 @@ def sync_app_subscription(subscription):
 
     price_id = items[0]["price"]["id"]
 
-    if price_id not in PRICE_MAP:
+    price_map = WRITER_PRICE_MAP if app_id == "noah-ai-writer" else PRICE_MAP
+
+    if price_id not in price_map:
         raise RuntimeError("Unknown subscription price")
 
     status = subscription["status"]
     active = status in ("active", "trialing")
-    plan = PRICE_MAP[price_id]
+    plan = price_map[price_id]
 
     ref = app_subscription_ref(uid, app_id)
 
