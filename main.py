@@ -566,8 +566,17 @@ def consume_writer_credit(transaction, ref, request_id, action):
     if data.get("subscriptionStatus") not in ("active", "trialing"):
         raise HTTPException(403, "Active subscription required")
 
-    limits = {"pro": 150, "business": 500, "premium": 999999}
-    limit = limits.get(data.get("plan"))
+    membership = WRITER_PRICE_MAP.get(data.get("priceId"), {})
+
+    if (
+        data.get("app") != "noah-ai-writer"
+        or data.get("checkoutReservation")
+        or not data.get("stripeSubscriptionId")
+        or membership.get("plan") != data.get("plan")
+    ):
+        raise HTTPException(403, "Invalid Writer subscription")
+
+    limit = membership.get("credits")
 
     if limit is None:
         raise HTTPException(403, "Invalid membership")
@@ -682,6 +691,14 @@ def ensure_writer_period(ref, uid):
     if data.get("subscriptionStatus") not in ("active", "trialing"):
         raise HTTPException(403, "Active subscription required")
 
+    if (
+        data.get("app") != "noah-ai-writer"
+        or data.get("uid") != uid
+        or not data.get("stripeSubscriptionId")
+        or WRITER_PRICE_MAP.get(data.get("priceId"), {}).get("plan") != data.get("plan")
+    ):
+        raise HTTPException(403, "Invalid Writer subscription")
+
     start = int(data.get("currentPeriodStart") or 0)
     end = int(data.get("currentPeriodEnd") or 0)
 
@@ -704,7 +721,7 @@ def ensure_writer_period(ref, uid):
     if (
         sub.get("id") != sid
         or metadata.get("uid") != uid
-        or metadata.get("app") not in ("noah-resume", "noah-workspace")
+        or metadata.get("app") != "noah-ai-writer"
         or sub.get("status") not in ("active", "trialing")
         or len(items) != 1
     ):
@@ -714,7 +731,7 @@ def ensure_writer_period(ref, uid):
 
     if (
         price != data.get("priceId")
-        or PRICE_MAP.get(price, {}).get("plan") != data.get("plan")
+        or WRITER_PRICE_MAP.get(price, {}).get("plan") != data.get("plan")
     ):
         raise HTTPException(503, "Subscription requires synchronization")
 
@@ -781,7 +798,7 @@ def writer_consume_credit(request: Request):
     if action not in ("reserve", "refund", "commit"):
         raise HTTPException(400, "Invalid credit action")
 
-    ref = app_subscription_ref(user["uid"], "noah-resume")
+    ref = app_subscription_ref(user["uid"], "noah-ai-writer")
 
     if action == "reserve":
         ensure_writer_period(ref, user["uid"])
@@ -802,6 +819,54 @@ def app_subscription(app_id: str, request: Request):
     doc = app_subscription_ref(
         user["uid"], app_id
     ).get()
+
+    if app_id == "noah-ai-writer":
+        import time
+
+        data = doc.to_dict() or {}
+
+        if data.get("accountDeleted") or data.get("deletionPending"):
+            raise HTTPException(403, "Account unavailable")
+
+        membership = WRITER_PRICE_MAP.get(data.get("priceId"), {})
+        status = data.get("subscriptionStatus", "inactive")
+
+        active = (
+            status in ("active", "trialing")
+            and data.get("app") == app_id
+            and data.get("uid") == user["uid"]
+            and bool(data.get("stripeSubscriptionId"))
+            and not data.get("checkoutReservation")
+            and bool(membership)
+            and membership.get("plan") == data.get("plan")
+        )
+
+        start = int(data.get("currentPeriodStart") or 0)
+        end = int(data.get("currentPeriodEnd") or 0)
+        period_valid = bool(start and start <= time.time() < end)
+
+        limit = membership.get("credits", 0) if active else 0
+
+        used = (
+            max(0, int(data.get("writerCreditsUsed", 0)))
+            if data.get("writerCreditPeriod") == start
+            else 0
+        )
+
+        remaining = max(0, limit - used) if period_valid else 0
+
+        return {
+            "app": app_id,
+            "plan": membership["plan"] if active else "free",
+            "subscriptionStatus": status if active else "inactive",
+            "credits": remaining,
+            "monthlyCreditLimit": limit,
+            "creditsUsed": used if active and period_valid else 0,
+            "creditsRemaining": remaining,
+            "billingPeriodValid": period_valid,
+            "currentPeriodEnd": end,
+            "cancelAtPeriodEnd": bool(data.get("cancelAtPeriodEnd"))
+        }
 
     if app_id == "scamcheck":
         data = doc.to_dict() or {}
@@ -1097,10 +1162,13 @@ async def create_app_checkout(app_id: str, request: Request):
 
     data = await request.json()
     price_id = data.get("price_id")
-    writer_checkout = (
-        app_id == "noah-resume"
-        and data.get("client") == "noah-ai-writer"
-    )
+    if (
+        data.get("client") == "noah-ai-writer"
+        and app_id != "noah-ai-writer"
+    ):
+        raise HTTPException(400, "Use dedicated Writer checkout")
+
+    writer_checkout = app_id == "noah-ai-writer"
 
     if app_id == "noah-commerce":
         price_id = "price_1UkJyaPE4wCsfg735ub4BPlF"
@@ -1316,7 +1384,7 @@ def sync_app_subscription(subscription):
         "updatedAt": firestore.SERVER_TIMESTAMP
     }
 
-    if app_id in ("noah-resume", "noah-workspace"):
+    if app_id in ("noah-resume", "noah-workspace", "noah-ai-writer"):
         period_start = (
             items[0].get("current_period_start")
             or subscription.get("current_period_start")
@@ -1768,7 +1836,7 @@ def commerce_billing_portal(request: Request):
 
 # NOAH WORKSPACE COMMERCIAL BILLING
 
-def noah_owned_subscription(request):
+def noah_owned_subscription(request, product="noah-resume"):
     user = authenticated_user(request)
 
     if not user.get("email_verified"):
@@ -1776,7 +1844,7 @@ def noah_owned_subscription(request):
 
     matches = []
 
-    for app_id in ("noah-resume",):
+    for app_id in (product,):
         ref = app_subscription_ref(user["uid"], app_id)
         saved = ref.get().to_dict() or {}
 
@@ -1900,6 +1968,44 @@ def noah_commercial_portal(request: Request):
         customer=sub["customer"],
         configuration=configuration,
         return_url=APP_URLS["noah-workspace"] + "/dashboard"
+    )
+
+    return {"url": session.url}
+
+
+
+@app.post("/apps/noah-writer/portal")
+def writer_billing_portal(request: Request):
+    sub = noah_owned_subscription(request, "noah-ai-writer")
+
+    if not sub:
+        raise HTTPException(404, "No subscription found")
+
+    items = sub.get("items", {}).get("data", [])
+
+    if (
+        len(items) != 1
+        or items[0]["price"]["id"] not in WRITER_PRICE_MAP
+    ):
+        raise HTTPException(403, "Invalid Writer subscription")
+
+    configuration = os.getenv("WRITER_PORTAL_CONFIGURATION")
+
+    if not configuration:
+        raise HTTPException(503, "Billing portal not configured")
+
+    for other in stripe.Subscription.list(
+        customer=sub["customer"], status="all", limit=100
+    ).auto_paging_iter():
+        if other.id != sub["id"]:
+            raise HTTPException(
+                409, "Shared customer requires billing support"
+            )
+
+    session = stripe.billing_portal.Session.create(
+        customer=sub["customer"],
+        configuration=configuration,
+        return_url="https://noah-ai-write.vercel.app/dashboard"
     )
 
     return {"url": session.url}
