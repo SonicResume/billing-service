@@ -540,11 +540,13 @@ def consume_writer_credit(transaction, ref, request_id, action):
         if previous.get("status") != "reserved":
             raise HTTPException(409, "Operation already finalized")
 
-        if data.get("writerCreditPeriod") == previous.get("period"):
+        free = previous.get("creditKind") == "free"
+        period_key = "writerFreeCreditDay" if free else "writerCreditPeriod"
+        used_key = "writerFreeCreditsUsed" if free else "writerCreditsUsed"
+
+        if data.get(period_key) == previous.get("period"):
             transaction.update(ref, {
-                "writerCreditsUsed": max(
-                    0, int(data.get("writerCreditsUsed", 0)) - 1
-                )
+                used_key: max(0, int(data.get(used_key, 0)) - 1)
             })
 
         transaction.update(operation, {"status": "refunded"})
@@ -564,7 +566,56 @@ def consume_writer_credit(transaction, ref, request_id, action):
         raise HTTPException(403, "Account unavailable")
 
     if data.get("subscriptionStatus") not in ("active", "trialing"):
-        raise HTTPException(403, "Active subscription required")
+        if (
+            data.get("app", "noah-ai-writer") != "noah-ai-writer"
+            or data.get("checkoutReservation")
+            or data.get("plan", "free") != "free"
+            or data.get("stripeSubscriptionId")
+            or data.get("subscriptionStatus", "inactive") != "inactive"
+        ):
+            raise HTTPException(403, "Invalid free membership")
+
+        day = int(time.time()) // 86400
+        limit = 5
+        used = (
+            max(0, int(data.get("writerFreeCreditsUsed", 0)))
+            if data.get("writerFreeCreditDay") == day else 0
+        )
+
+        if previous:
+            if (
+                previous.get("status") != "reserved"
+                or previous.get("creditKind") != "free"
+                or previous.get("period") != day
+            ):
+                raise HTTPException(409, "Operation already finalized")
+
+            return {
+                "allowed": True,
+                "limit": limit,
+                "remaining": max(0, limit - used)
+            }
+
+        if used >= limit:
+            raise HTTPException(402, "Daily free AI credits exhausted")
+
+        transaction.set(ref, {
+            "writerFreeCreditDay": day,
+            "writerFreeCreditsUsed": used + 1
+        }, merge=True)
+
+        transaction.set(operation, {
+            "status": "reserved",
+            "creditKind": "free",
+            "period": day,
+            "createdAt": firestore.SERVER_TIMESTAMP
+        })
+
+        return {
+            "allowed": True,
+            "limit": limit,
+            "remaining": limit - used - 1
+        }
 
     membership = WRITER_PRICE_MAP.get(data.get("priceId"), {})
 
@@ -595,6 +646,7 @@ def consume_writer_credit(transaction, ref, request_id, action):
         if (
             previous.get("status") != "reserved"
             or previous.get("period") != start
+            or previous.get("creditKind", "paid") != "paid"
         ):
             raise HTTPException(409, "Operation already finalized")
 
@@ -801,7 +853,11 @@ def writer_consume_credit(request: Request):
     ref = app_subscription_ref(user["uid"], "noah-ai-writer")
 
     if action == "reserve":
-        ensure_writer_period(ref, user["uid"])
+        data = ref.get().to_dict() or {}
+
+        if data.get("subscriptionStatus") in ("active", "trialing"):
+            ensure_writer_period(ref, user["uid"])
+
         recover_writer_reservations(ref)
 
     return consume_writer_credit(
@@ -854,6 +910,39 @@ def app_subscription(app_id: str, request: Request):
         )
 
         remaining = max(0, limit - used) if period_valid else 0
+
+        if not active:
+            if (
+                status != "inactive"
+                or data.get("app", app_id) != app_id
+                or data.get("uid", user["uid"]) != user["uid"]
+                or data.get("plan", "free") != "free"
+                or data.get("stripeSubscriptionId")
+                or data.get("checkoutReservation")
+            ):
+                raise HTTPException(403, "Membership unavailable")
+
+            day = int(time.time()) // 86400
+            free_used = (
+                max(0, int(data.get("writerFreeCreditsUsed", 0)))
+                if data.get("writerFreeCreditDay") == day else 0
+            )
+            free_remaining = max(0, 5 - free_used)
+
+            return {
+                "app": app_id,
+                "plan": "free",
+                "subscriptionStatus": "inactive",
+                "credits": free_remaining,
+                "dailyCreditLimit": 5,
+                "monthlyCreditLimit": 0,
+                "creditsUsed": free_used,
+                "creditsRemaining": free_remaining,
+                "freeCreditsRemaining": free_remaining,
+                "billingPeriodValid": True,
+                "currentPeriodEnd": (day + 1) * 86400,
+                "cancelAtPeriodEnd": False
+            }
 
         return {
             "app": app_id,

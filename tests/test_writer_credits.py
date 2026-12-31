@@ -141,5 +141,63 @@ class WriterTests(unittest.TestCase):
         with self.assertRaises(HTTPException):
             self.call()
 
+
+class FreeWriterTests(unittest.TestCase):
+    def setUp(self):
+        self.ref = Ref({})
+        self.tx = Transaction()
+
+    def call(self, action="reserve", key="free-1"):
+        return consume(self.tx, self.ref, key, action)
+
+    def test_free_allowance(self):
+        for i in range(5):
+            result = self.call(key=f"free-{i}")
+            self.assertEqual(result["remaining"], 4-i)
+
+        with self.assertRaises(HTTPException) as e:
+            self.call(key="free-extra")
+        self.assertEqual(e.exception.status_code, 402)
+
+    def test_free_duplicate(self):
+        self.call()
+        self.assertEqual(self.call()["remaining"], 4)
+
+    def test_free_refund(self):
+        self.call()
+        self.call("refund")
+        self.call("refund")
+        self.assertEqual(self.ref.data["writerFreeCreditsUsed"], 0)
+
+    def test_free_renewal(self):
+        self.ref.data = {
+            "writerFreeCreditDay": int(time.time()) // 86400 - 1,
+            "writerFreeCreditsUsed": 5
+        }
+        self.assertEqual(self.call()["remaining"], 4)
+
+    def test_deleted_account(self):
+        self.ref.data = {"accountDeleted": True}
+        with self.assertRaises(HTTPException):
+            self.call()
+
+    def test_pending_checkout(self):
+        self.ref.data = {"checkoutReservation": True}
+        with self.assertRaises(HTTPException):
+            self.call()
+
+    def test_separate_paid_credits(self):
+        self.ref.data = {"writerCreditsUsed": 100}
+        self.call()
+        self.call("refund")
+        self.assertEqual(self.ref.data["writerCreditsUsed"], 100)
+
+    def test_free_commit(self):
+        self.call()
+        self.call("commit")
+        with self.assertRaises(HTTPException):
+            self.call("refund")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
