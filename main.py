@@ -1167,6 +1167,7 @@ async def create_app_checkout(app_id: str, request: Request):
     user = authenticated_user(request)
 
     if app_id not in APP_URLS:
+        print("CHECKOUT REJECTED: Unknown application", flush=True)
         raise HTTPException(400, "Unknown application")
 
     data = await request.json()
@@ -1175,6 +1176,7 @@ async def create_app_checkout(app_id: str, request: Request):
         data.get("client") == "noah-ai-writer"
         and app_id != "noah-ai-writer"
     ):
+        print("CHECKOUT REJECTED: Use dedicated Writer checkout", flush=True)
         raise HTTPException(400, "Use dedicated Writer checkout")
 
     writer_checkout = app_id == "noah-ai-writer"
@@ -1182,11 +1184,13 @@ async def create_app_checkout(app_id: str, request: Request):
     if app_id == "noah-commerce":
         price_id = "price_1UkJyaPE4wCsfg735ub4BPlF"
     elif price_id == "price_1UkJyaPE4wCsfg735ub4BPlF":
+        print("CHECKOUT REJECTED: Price not available for this application", flush=True)
         raise HTTPException(400, "Price not available for this application")
 
     price_map = WRITER_PRICE_MAP if app_id == "noah-ai-writer" else PRICE_MAP
 
     if price_id not in price_map:
+        print("CHECKOUT REJECTED: Invalid subscription price", flush=True)
         raise HTTPException(400, "Invalid subscription price")
 
     if (
@@ -1202,6 +1206,7 @@ async def create_app_checkout(app_id: str, request: Request):
     uid = user["uid"]
 
     if not email and app_id != "noah-commerce":
+        print("CHECKOUT REJECTED: Account email required", flush=True)
         raise HTTPException(400, "Account email required")
 
     if app_id != "noah-commerce" and not user.get("email_verified"):
