@@ -437,7 +437,7 @@ def verify_payment(session_id: str):
 from firebase_admin import auth as firebase_auth
 
 APP_URLS = {
-    "noah-ai-writer": "https://noah-ai-write.vercel.app",
+    "noah-ai-writer": "https://writer.sonicresume.com",
     "noah-resume": "https://noah-resume.vercel.app",
     "scamcheck": "https://srg-scam-check-u12f.vercel.app",
     "noah-workspace": "https://noah.sonicresume.com",
@@ -1349,7 +1349,7 @@ async def create_app_checkout(app_id: str, request: Request):
             )
 
     base_url = (
-        "https://noah-ai-write.vercel.app"
+        "https://writer.sonicresume.com"
         if writer_checkout else APP_URLS[app_id]
     )
 
@@ -2108,7 +2108,7 @@ def writer_billing_portal(request: Request):
     session = stripe.billing_portal.Session.create(
         customer=sub["customer"],
         configuration=configuration,
-        return_url="https://noah-ai-write.vercel.app/dashboard"
+        return_url="https://writer.sonicresume.com/dashboard"
     )
 
     return {"url": session.url}
