@@ -532,7 +532,7 @@ def scamcheck_consume_credit(request: Request):
 
 
 @firestore.transactional
-def consume_writer_credit(transaction, ref, request_id, action):
+def consume_writer_credit(transaction, ref, request_id, action, daily_limit=5):
     import time
 
     operation = ref.collection("writerOperations").document(request_id)
@@ -585,7 +585,7 @@ def consume_writer_credit(transaction, ref, request_id, action):
             raise HTTPException(403, "Invalid free membership")
 
         day = int(time.time()) // 86400
-        limit = 5
+        limit = daily_limit
         used = (
             max(0, int(data.get("writerFreeCreditsUsed", 0)))
             if data.get("writerFreeCreditDay") == day else 0
@@ -869,8 +869,15 @@ def writer_consume_credit(request: Request):
 
         recover_writer_reservations(ref)
 
+    owner = (
+        user.get("email_verified") is True
+        and str(user.get("email", "")).strip().lower()
+        == "lubeliafrag@gmail.com"
+    )
+
     return consume_writer_credit(
-        db.transaction(), ref, request_id, action
+        db.transaction(), ref, request_id, action,
+        daily_limit=100 if owner else 5
     )
 
 
@@ -936,14 +943,20 @@ def app_subscription(app_id: str, request: Request):
                 max(0, int(data.get("writerFreeCreditsUsed", 0)))
                 if data.get("writerFreeCreditDay") == day else 0
             )
-            free_remaining = max(0, 5 - free_used)
+            owner = (
+                user.get("email_verified") is True
+                and str(user.get("email", "")).strip().lower()
+                == "lubeliafrag@gmail.com"
+            )
+            daily_limit = 100 if owner else 5
+            free_remaining = max(0, daily_limit - free_used)
 
             return {
                 "app": app_id,
                 "plan": "free",
                 "subscriptionStatus": "inactive",
                 "credits": free_remaining,
-                "dailyCreditLimit": 5,
+                "dailyCreditLimit": daily_limit,
                 "monthlyCreditLimit": 0,
                 "creditsUsed": free_used,
                 "creditsRemaining": free_remaining,
