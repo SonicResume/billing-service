@@ -1319,10 +1319,12 @@ async def create_app_checkout(app_id: str, request: Request):
         if previous.status == "open":
             if pending.get("pendingPriceId") != price_id:
                 if (
-                    app_id == "noah-commerce"
+                    app_id in ("noah-commerce", "noah-workspace", "noah-resume")
                     and previous.payment_status == "unpaid"
                     and getattr(previous.metadata, "uid", None) == uid
-                    and getattr(previous.metadata, "app", None) == app_id
+                    and getattr(previous.metadata, "app", None) == (
+                        "noah-resume" if app_id == "noah-workspace" else app_id
+                    )
                 ):
                     previous = stripe.checkout.Session.expire(session_id)
                 else:
